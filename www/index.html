@@ -47,6 +47,10 @@ select,input[type=text],input[type=password],input[type=date]{width:100%;backgro
 .log{font:12px/1.7 ui-monospace,Menlo,monospace;color:var(--dim);margin-top:14px;white-space:pre-wrap}
 .lbl{font:12px ui-monospace,Menlo,monospace;color:var(--dim);margin:16px 0 4px;display:block}
 .foot{margin-top:28px}
+.item.on{background:var(--card);box-shadow:inset 4px 0 0 var(--ink)}
+.item{display:flex;gap:10px;align-items:center}
+.item .grow{flex:1;min-width:0}
+.item .t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .big{font:700 44px ui-monospace,Menlo,monospace;margin:20px 0}
 #toast{position:fixed;left:12px;right:12px;bottom:calc(env(safe-area-inset-bottom,0px) + 14px);background:var(--ink);color:var(--bg);padding:10px 12px;font:12px ui-monospace,Menlo,monospace;display:none;z-index:20}
 .modal{position:fixed;inset:0;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;padding:20px;z-index:30}
@@ -106,7 +110,7 @@ function sure(msg) {
 
 /* ---------- settings ---------- */
 let saved = {}; try { saved = JSON.parse(localStorage.getItem('drill.s') || '{}'); } catch (e) {}
-const S = Object.assign({ key: '', model: 'gemini-3.8-flash', ttsModel: 'gemini-3.8-flash-tts', voice: 'Kore', speed: 1.15, lang: 'English' }, saved);
+const S = Object.assign({ key: '', model: 'gemini-3.8-flash', ttsModel: 'gemini-3.8-flash-tts', voice: 'Kore', speed: 1.15, engine: 'gemini', ans: 'yes' }, saved);
 const saveS = () => localStorage.setItem('drill.s', JSON.stringify(S));
 
 /* ---------- storage (IndexedDB) ---------- */
@@ -152,15 +156,22 @@ async function fixModel(kind) {
 async function gem(kind, body, tries = 2) {
   if (!S.key) throw new Error('Add your Gemini API key in Settings first.');
   let fixed = false;
-  for (let i = 0; i <= tries + 1; i++) {
+  for (let i = 0; i <= tries + 2; i++) {
     const model = S[kind === 'tts' ? 'ttsModel' : 'model'];
-    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': S.key }, body: JSON.stringify(body)
-    });
+    let r;
+    try {
+      r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': S.key }, body: JSON.stringify(body)
+      });
+    } catch (e) {
+      if (i < tries) { await sleep(1200); continue; }
+      throw new Error('Network error: ' + e.message);
+    }
     if (r.ok) return r.json();
     const t = await r.text(); let msg = t; try { msg = JSON.parse(t).error.message; } catch (e) {}
     if (r.status === 404 && !fixed) { fixed = true; await fixModel(kind); continue; }
-    if ((r.status === 503 || r.status === 429) && i < tries) { await sleep(3000 * (i + 1)); continue; }
+    if (r.status === 400 && body.generationConfig && body.generationConfig.thinkingConfig && /think/i.test(msg)) { delete body.generationConfig.thinkingConfig; continue; }
+    if ((r.status === 503 || r.status === 429) && i < tries) { await sleep(2500 * (i + 1)); continue; }
     throw new Error(r.status + ': ' + String(msg).slice(0, 260));
   }
 }
@@ -196,64 +207,29 @@ For each question return:
 - options: in order, key is a, b, c or d (the circled letters ⓐ ⓑ ⓒ ⓓ map to a, b, c, d).
 - book_answer: the answer printed in the book. It is the letter inside the black filled circle at the right end of the question's block (right margin of its column). Return a single lowercase letter a/b/c/d, or null if you cannot see it.
 - figure_box: if a diagram or figure belongs to this question (or its shared context), a tight box around it as [ymin, xmin, ymax, xmax] on a 0-1000 scale relative to the whole image, else null.
-Ignore page headers, side notes, icons and partial questions cut off at the page edge. The photo may be tilted or curved; read carefully.`;
+Ignore page headers, side notes, icons, 'TOP TIPS' boxes, numbered fact lists that are not MCQs, and partial questions cut off at the page edge. The photo may be tilted or curved; read carefully.`;
 
 async function extract(b64) {
   const j = await gem('vision', {
     contents: [{ parts: [{ inline_data: { mime_type: 'image/jpeg', data: b64 } }, { text: EXTRACT_PROMPT }] }],
-    generationConfig: { responseMimeType: 'application/json', responseSchema: SCHEMA }
+    generationConfig: { responseMimeType: 'application/json', responseSchema: SCHEMA, thinkingConfig: { thinkingLevel: 'minimal' } }
   });
   return parseJSON(textOf(j)).questions || [];
 }
 
-const LANGS = {
-  English: 'Write the explanation in simple English (keep key Bangla terms in brackets if useful).',
-  Bangla: 'Write the explanation in simple Bangla (বাংলা), keeping technical terms in English in brackets.',
-  Match: 'Write the explanation in the same language as the question.'
-};
-const verifyPrompt = () => `You are a patient, expert tutor checking MCQs from a textbook page (Bangladesh HSC level). The attached image is the source page. The JSON below lists questions already extracted from it (id, text, options, book_answer = the answer printed in the book, may be null or wrong).
-For each question:
-1. Work out the correct option yourself. Use Google Search to verify facts whenever you are not completely sure (prefer NCTB textbooks and reputable sources). If a question depends on a diagram, look at the page image.
-2. Compare it with book_answer.
-3. Write a spoken-style explanation that teaches the student: first the core concept in 2-3 simple sentences, then why the correct option is right, then one short line on why the other options are wrong. Maximum 90 words. Plain text only: no markdown, no bullet symbols, no circled letters; say "option c". ${LANGS[S.lang] || LANGS.English}
-Return ONLY a JSON array, no other text: [{"id":0,"ai_answer":"c","confidence":"high|medium|low","explanation":"...","note":"one short sentence only if book_answer is missing or disagrees, else empty"}]
-Questions:
-`;
-
 const CIRC = { 'ⓐ': 'a', 'ⓑ': 'b', 'ⓒ': 'c', 'ⓓ': 'd', 'Ⓐ': 'a', 'Ⓑ': 'b', 'Ⓒ': 'c', 'Ⓓ': 'd' };
 const norm = a => { a = (a || '').toString().trim(); a = CIRC[a] || a.toLowerCase(); return /^[a-d]$/.test(a) ? a : null; };
-
-async function verify(b64, qs, onDone) {
-  const B = 6;
-  for (let i = 0; i < qs.length; i += B) {
-    const chunk = qs.slice(i, i + B);
-    const payload = chunk.map((q, k) => ({ id: k, context: q.ctx, text: q.text, statements: q.stmts, options: q.opts, book_answer: q.book }));
-    try {
-      const j = await gem('vision', {
-        contents: [{ parts: [{ inline_data: { mime_type: 'image/jpeg', data: b64 } }, { text: verifyPrompt() + JSON.stringify(payload) }] }],
-        tools: [{ google_search: {} }]
-      });
-      for (const r of parseJSON(textOf(j))) {
-        const q = chunk[r.id]; if (!q) continue;
-        q.ai = norm(r.ai_answer); q.conf = r.confidence || ''; q.explain = r.explanation || ''; q.note = r.note || '';
-        if (!q.correct) q.correct = q.ai;
-        q.flag = !!(q.book && q.ai && q.book !== q.ai);
-      }
-    } catch (e) { onDone(Math.min(i + B, qs.length), 'batch failed: ' + e.message); continue; }
-    onDone(Math.min(i + B, qs.length));
-  }
-}
 
 /* ---------- image ---------- */
 function loadImg(file) {
   return new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error('Cannot read this image')); i.src = URL.createObjectURL(file); });
 }
 async function prep(file) {
-  const im = await loadImg(file), M = 2200, sc = Math.min(1, M / Math.max(im.naturalWidth, im.naturalHeight));
+  const im = await loadImg(file), M = 2000, sc = Math.min(1, M / Math.max(im.naturalWidth, im.naturalHeight));
   const c = document.createElement('canvas'); c.width = Math.round(im.naturalWidth * sc); c.height = Math.round(im.naturalHeight * sc);
   c.getContext('2d').drawImage(im, 0, 0, c.width, c.height);
   URL.revokeObjectURL(im.src);
-  return { canvas: c, b64: c.toDataURL('image/jpeg', .85).split(',')[1] };
+  return { canvas: c, b64: c.toDataURL('image/jpeg', .8).split(',')[1] };
 }
 function crop(canvas, box) {
   if (!Array.isArray(box) || box.length !== 4) return null;
@@ -270,7 +246,7 @@ function toQ(r, canvas) {
   const opts = (r.options || []).map((o, i) => ({ k: norm(o.key) || 'abcd'[i] || '?', t: o.text || '' }));
   const book = norm(r.book_answer);
   return { id: uid(), n: r.number ?? null, kind: r.kind || 'mcq', ctx: r.context || '', text: r.text || '', stmts: r.statements || [], opts,
-    book, correct: book, ai: null, flag: false, conf: '', explain: '', note: '', figure: crop(canvas, r.figure_box) };
+    book, correct: book, figure: crop(canvas, r.figure_box) };
 }
 
 /* ---------- speech ---------- */
@@ -288,7 +264,7 @@ const Voice = {
     const k = S.voice + '|' + S.ttsModel + '|' + text;
     if (this.cache.has(k)) return this.cache.get(k);
     const j = await gem('tts', {
-      contents: [{ parts: [{ text: 'Say this clearly and warmly, like a good teacher explaining to a student, at a natural steady pace: ' + text }] }],
+      contents: [{ parts: [{ text: 'Read this aloud clearly in a natural, friendly voice: ' + text }] }],
       generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: S.voice } } } }
     });
     const part = (j.candidates?.[0]?.content?.parts || []).find(p => p.inlineData || p.inline_data);
@@ -303,6 +279,7 @@ const Voice = {
   async say(text) {
     this.stop(); const my = this.token; this.speaking = true;
     try {
+      if (S.engine === 'device') throw new Error('device');
       const url = await this.get(text);
       if (my !== this.token) return false;
       this.el.src = url; this.el.preservesPitch = true; this.el.playbackRate = S.speed;
@@ -311,7 +288,7 @@ const Voice = {
       const ok = await done; if (my === this.token) this.speaking = false; return ok;
     } catch (e) {
       if (my !== this.token) return false;
-      if (!this.warned) { toast('Using device voice: ' + e.message); this.warned = true; }
+      if (e.message !== 'device' && !this.warned) { toast('Using device voice: ' + e.message); this.warned = true; }
       const ok = await new Promise(res => {
         try { const u = new SpeechSynthesisUtterance(text); u.rate = S.speed; u.onend = () => res(true); u.onerror = () => res(false); speechSynthesis.speak(u); } catch (e2) { res(false); }
       });
@@ -322,9 +299,8 @@ const Voice = {
 const RN = ['i', 'ii', 'iii', 'iv', 'v'];
 const optText = (q, k) => (q.opts.find(o => o.k === k) || {}).t || '';
 const spokenQ = q => ['Question ' + (q.n ?? '') + '.', q.ctx, q.text, ...q.stmts.map((s, i) => RN[i] + '. ' + s), ...q.opts.map(o => 'Option ' + o.k + '. ' + o.t + '.')].filter(Boolean).join(' ');
-const spokenA = q => q.flag
-  ? `The book marks option ${q.book}, but checking online suggests option ${q.ai}. ${q.explain}`
-  : `The answer is option ${q.correct}, ${optText(q, q.correct)}. ${q.explain || ''}`;
+const spokenA = q => q.correct ? `Answer: option ${q.correct}, ${optText(q, q.correct)}.` : '';
+const spoken = q => spokenQ(q) + (S.ans === 'yes' ? ' ' + spokenA(q) : '');
 
 /* ---------- navigation ---------- */
 let RUN = 0;
@@ -359,23 +335,44 @@ async function home() {
 }
 
 /* ---------- set ---------- */
+function parseNums(str) {
+  const out = new Set();
+  for (const part of str.split(/[,\s]+/).filter(Boolean)) {
+    const m = /^(\d+)\s*[-–to]+\s*(\d+)$/.exec(part);
+    if (m) { for (let n = +m[1]; n <= +m[2] && n - +m[1] < 500; n++) out.add(n); }
+    else if (/^\d+$/.test(part)) out.add(+part);
+  }
+  return out;
+}
 async function setView(p) {
   const set = (await DB.all()).find(s => s.id === p.id);
   if (!set) { history.back(); return; }
-  const mark = q => q.flag ? '⚠' : (q.ai ? '✓' : '·');
-  view(set.name, [
-    h('div', { class: 'meta' }, `${set.qs.length} questions · ${fmtDate(set.date)}`),
-    h('div', { class: 'row' },
-      btn('Study', () => go('study', { id: set.id, i: 0 }), 'solid'),
-      btn('Quiz', () => go('quiz', { id: set.id }), 'solid'),
-      btn('+ Scan', () => go('scan', { id: set.id }))),
-    h('div', { class: 'row' },
-      btn('Rename', async () => { const n = await ask('Set name', set.name); if (n && n.trim()) { set.name = n.trim(); await DB.put(set); setView(p); } }, 'small'),
-      btn('Change date', async () => { const d = await ask('Date', set.date, 'date'); if (d && /^\d{4}-\d\d-\d\d$/.test(d)) { set.date = d; await DB.put(set); setView(p); } }, 'small'),
-      btn('Delete set', async () => { if (await sure('Delete this set and all its questions?')) { await DB.del(set.id); history.back(); } }, 'small danger')),
-    h('div', {}, set.qs.map((q, i) => h('div', { class: 'item', onclick: () => go('study', { id: set.id, i }) },
-      h('div', { class: 't' }, `${mark(q)}  Q${q.n ?? '?'}  ${q.text.slice(0, 70)}`))))
-  ]);
+  const sel = new Set();
+  const ids = () => sel.size ? set.qs.filter(q => sel.has(q.id)).map(q => q.id) : null;
+  const noAns = set.qs.filter(q => !q.correct).length;
+  function draw() {
+    const inp = h('input', { type: 'text', placeholder: 'numbers: 152-157, 160', inputmode: 'numeric' });
+    const label = sel.size ? `${sel.size} selected` : 'all';
+    view(set.name, [
+      h('div', { class: 'meta' }, `${set.qs.length} questions · ${fmtDate(set.date)}` + (noAns ? ` · ${noAns} without answer` : '')),
+      h('div', { class: 'row' },
+        btn('▶ Listen ' + label, () => go('study', { id: set.id, ids: ids(), i: 0, auto: 1 }), 'solid'),
+        btn('Quiz ' + label, () => go('quiz', { id: set.id, only: ids() }), 'solid')),
+      h('div', { class: 'row' }, inp,
+        btn('Select', () => { const ns = parseNums(inp.value); set.qs.forEach(q => { if (ns.has(q.n)) sel.add(q.id); }); draw(); }, 'small'),
+        btn('All', () => { set.qs.forEach(q => sel.add(q.id)); draw(); }, 'small'),
+        btn('None', () => { sel.clear(); draw(); }, 'small')),
+      h('div', {}, set.qs.map((q, i) => h('div', { class: 'item' + (sel.has(q.id) ? ' on' : ''), onclick: () => { sel.has(q.id) ? sel.delete(q.id) : sel.add(q.id); draw(); } },
+        h('div', { class: 'grow' }, h('div', { class: 't' }, `Q${q.n ?? '?'}  ${q.text.slice(0, 60)}`), h('div', { class: 'm' }, q.correct ? 'answer ' + q.correct.toUpperCase() : 'no answer found')),
+        h('button', { class: 'small', onclick: e => { e.stopPropagation(); go('study', { id: set.id, i }); } }, 'open')))),
+      h('div', { class: 'row foot' },
+        btn('+ Scan', () => go('scan', { id: set.id }), 'small'),
+        btn('Rename', async () => { const n = await ask('Set name', set.name); if (n && n.trim()) { set.name = n.trim(); await DB.put(set); draw(); } }, 'small'),
+        btn('Date', async () => { const d = await ask('Date', set.date, 'date'); if (d && /^\d{4}-\d\d-\d\d$/.test(d)) { set.date = d; await DB.put(set); draw(); } }, 'small'),
+        btn('Delete set', async () => { if (await sure('Delete this set and all its questions?')) { await DB.del(set.id); history.back(); } }, 'small danger'))
+    ]);
+  }
+  draw();
 }
 
 /* ---------- scan ---------- */
@@ -401,17 +398,17 @@ async function scanView(p) {
     let set = sel.value === 'new' ? { id: uid(), name: 'Scan · ' + fmtDate(t), date: t, created: Date.now(), qs: [] } : sets.find(s => s.id === sel.value);
     for (let f = 0; f < files.length; f++) {
       try {
+        const t0 = Date.now();
         say(`Image ${f + 1}/${files.length}: reading…`);
         const { canvas, b64 } = await prep(files[f]);
+        const t1 = Date.now();
         const raw = await extract(b64);
-        if (!raw.length) { say('  no questions found'); continue; }
-        const qs = raw.map(r => toQ(r, canvas));
-        say(`  found ${qs.length} questions, ${qs.filter(q => q.figure).length} figures, ${qs.filter(q => q.book).length} book answers`);
+        const t2 = Date.now();
+        const have = new Set(set.qs.map(q => q.n + '|' + q.text.slice(0, 30)));
+        const qs = raw.map(r => toQ(r, canvas)).filter(q => !have.has(q.n + '|' + q.text.slice(0, 30)));
+        if (!qs.length) { say('  no new questions found'); continue; }
         set.qs.push(...qs); await DB.put(set);
-        say('  checking answers online…');
-        await verify(b64, qs, (n, err) => say(err ? '  ' + err : `  ${n}/${qs.length} explained`));
-        await DB.put(set);
-        say(`  done · ${qs.filter(q => q.flag).length} to double-check`);
+        say(`  ${qs.length} questions, ${qs.filter(q => q.correct).length} with answers (prep ${((t1 - t0) / 1000).toFixed(1)}s, AI ${((t2 - t1) / 1000).toFixed(1)}s)`);
       } catch (e) { say('Error: ' + e.message); }
     }
     if (set.qs.length) after.replaceChildren(btn('Open set', () => { history.replaceState({ v: 'set', p: { id: set.id } }, ''); render(); }, 'solid'));
@@ -420,7 +417,7 @@ async function scanView(p) {
   view('Scan', [
     h('span', { class: 'lbl' }, 'Add to'), sel,
     h('div', { class: 'row', style: 'margin-top:14px' }, b1, b2), cam, gal,
-    h('p', { class: 'dim' }, 'Photo a page. The app finds each MCQ and its answer mark, checks them online, then writes a spoken explanation.'),
+    h('p', { class: 'dim' }, 'Photo a page. The app reads every MCQ and the answer mark on the right side.'),
     log, after
   ]);
 }
@@ -439,64 +436,45 @@ function qBlock(q, { reveal = false, picked = null, onPick = null } = {}) {
     }))
   ];
 }
-function badge(q, onSwitch) {
-  const low = q.conf === 'low' ? ' · low confidence' : '';
-  if (q.flag) return h('button', { class: 'badge warn', onclick: onSwitch },
-    `⚠ Book says ${q.book.toUpperCase()}, web says ${q.ai.toUpperCase()}. Using ${q.correct.toUpperCase()} (${q.correct === q.book ? 'book' : 'web'}). Tap to switch.${q.note ? ' ' + q.note : ''}${low}`);
-  if (q.ai && q.book) return h('div', { class: 'badge ok' }, '✓ Book and web agree' + low);
-  if (q.ai) return h('div', { class: 'badge' }, 'Answer from web check (no answer mark found in photo)' + low);
-  return h('div', { class: 'badge' }, 'Not verified');
-}
 
-/* ---------- study ---------- */
+/* ---------- listen / study ---------- */
 async function studyView(p) {
-  const all = await DB.all(), set = all.find(s => s.id === p.id);
+  const set = (await DB.all()).find(s => s.id === p.id);
   if (!set || !set.qs.length) { history.back(); return; }
-  let i = Math.max(0, Math.min(p.i || 0, set.qs.length - 1)), shown = false, playing = false;
-  const SP = [1, 1.25, 1.5, 1.75, 0.85];
-  const nav = d => { RUN++; playing = false; Voice.stop(); i = Math.max(0, Math.min(set.qs.length - 1, i + d)); shown = false; history.replaceState({ v: 'study', p: { id: set.id, i } }, ''); draw(); };
-  async function teach() {
-    if (Voice.speaking) { RUN++; Voice.stop(); playing = false; draw(); return; }
-    const q = set.qs[i]; shown = true; draw();
-    await Voice.say(spokenQ(q) + ' ' + spokenA(q)); draw();
-  }
-  async function playAll() {
-    if (playing) { RUN++; playing = false; Voice.stop(); draw(); return; }
+  const list = p.ids ? p.ids.map(id => set.qs.find(q => q.id === id)).filter(Boolean) : set.qs;
+  if (!list.length) { history.back(); return; }
+  let i = Math.max(0, Math.min(p.i || 0, list.length - 1)), shown = false, playing = false;
+  const SP = [1, 1.25, 1.5, 1.75, 2, 0.85];
+  const keep = () => history.replaceState({ v: 'study', p: { id: set.id, ids: p.ids || null, i } }, '');
+  const stop = () => { RUN++; playing = false; Voice.stop(); };
+  const nav = d => { stop(); i = Math.max(0, Math.min(list.length - 1, i + d)); shown = false; keep(); draw(); };
+  async function play() {
+    if (playing) { stop(); draw(); return; }
     const tok = ++RUN; playing = true;
-    while (tok === RUN && i < set.qs.length) {
-      shown = true; draw();
-      const q = set.qs[i], nx = set.qs[i + 1];
-      if (nx) Voice.prefetch(spokenQ(nx) + ' ' + spokenA(nx));
-      const ok = await Voice.say(spokenQ(q) + ' ' + spokenA(q));
+    while (tok === RUN && i < list.length) {
+      shown = S.ans === 'yes'; draw();
+      for (const nx of list.slice(i + 1, i + 3)) Voice.prefetch(spoken(nx));
+      const ok = await Voice.say(spoken(list[i]));
       if (!ok || tok !== RUN) break;
-      await sleep(600);
-      if (i < set.qs.length - 1) { i++; history.replaceState({ v: 'study', p: { id: set.id, i } }, ''); } else break;
+      await sleep(S.ans === 'yes' ? 500 : 2500);
+      if (S.ans !== 'yes') { shown = true; draw(); await sleep(1500); if (tok !== RUN) break; }
+      if (i < list.length - 1) { i++; keep(); } else break;
     }
     if (tok === RUN) { playing = false; draw(); }
   }
   function draw() {
-    const q = set.qs[i];
+    const q = list[i];
     view(set.name, [
-      h('div', { class: 'meta' }, `Q${q.n ?? '?'} · ${i + 1}/${set.qs.length}`),
+      h('div', { class: 'meta' }, `Q${q.n ?? '?'} · ${i + 1}/${list.length}`),
       qBlock(q, { reveal: shown }),
-      shown ? h('div', { class: 'ans' },
-        h('div', { class: 'a' }, 'Answer: ' + (q.correct ? q.correct.toUpperCase() : '?')),
-        badge(q, async () => { q.correct = q.correct === q.book ? q.ai : q.book; await DB.put(set); draw(); }),
-        h('p', { class: 'ex' }, q.explain || 'No explanation yet. Scan again or check your key.')) : null,
       h('div', { class: 'row' }, btn('◀', () => nav(-1)), btn(shown ? 'Hide answer' : 'Show answer', () => { shown = !shown; draw(); }), btn('▶', () => nav(1))),
       h('div', { class: 'row' },
-        btn(Voice.speaking && !playing ? '■ Stop' : '▶ Teach me', teach, 'solid'),
-        btn(playing ? '■ Stop all' : 'Play all', playAll),
-        btn(S.speed + '×', () => { S.speed = SP[(SP.indexOf(S.speed) + 1) % SP.length]; saveS(); Voice.el.playbackRate = S.speed; draw(); })),
-      h('div', { class: 'foot' }, btn('Delete this question', async () => {
-        if (!(await sure('Delete this question?'))) return;
-        set.qs.splice(i, 1); await DB.put(set);
-        if (!set.qs.length) { history.back(); return; }
-        i = Math.min(i, set.qs.length - 1); shown = false; draw();
-      }, 'small danger'))
+        btn(playing ? '■ Stop' : '▶ Listen from here', play, 'solid'),
+        btn(S.speed + '×', () => { S.speed = SP[(SP.indexOf(S.speed) + 1) % SP.length] || 1; saveS(); Voice.el.playbackRate = S.speed; draw(); }))
     ]);
   }
   draw();
+  if (p.auto) { p.auto = 0; history.replaceState({ v: 'study', p: { id: set.id, ids: p.ids || null, i } }, ''); play(); }
 }
 
 /* ---------- quiz ---------- */
@@ -514,14 +492,13 @@ async function quizView(p) {
     view(title, [
       h('div', { class: 'meta' }, `${i + 1}/${pool.length} · score ${score}`),
       qBlock(q, { reveal: !!picked, picked, onPick: k => {
-        picked = k; if (k === q.correct) score++; else wrong.push(q.id); draw();
+        picked = k;
+        if (k === q.correct) { score++; draw(); const my = i; setTimeout(() => { if (i === my && picked) { i++; picked = null; draw(); } }, 650); }
+        else { wrong.push(q.id); draw(); }
       } }),
-      picked ? h('div', { class: 'ans' },
-        h('div', { class: 'a' }, picked === q.correct ? 'Correct' : 'Answer: ' + q.correct.toUpperCase()),
-        h('p', { class: 'ex' }, q.explain || ''),
-        h('div', { class: 'row', style: 'margin-top:12px' },
-          btn(Voice.speaking ? '■ Stop' : '▶ Explain', async () => { if (Voice.speaking) { Voice.stop(); draw(); return; } Voice.say(spokenA(q)).then(draw); draw(); }),
-          btn(i + 1 >= pool.length ? 'Finish' : 'Next →', () => { Voice.stop(); i++; picked = null; draw(); }, 'solid'))) : null
+      picked && picked !== q.correct ? h('div', { class: 'ans' },
+        h('div', { class: 'a' }, 'Answer: ' + q.correct.toUpperCase()),
+        h('div', { class: 'row', style: 'margin-top:12px' }, btn(i + 1 >= pool.length ? 'Finish' : 'Next →', () => { i++; picked = null; draw(); }, 'solid'))) : null
     ]);
   }
   async function end() {
@@ -532,7 +509,7 @@ async function quizView(p) {
     view('Result', [
       h('div', { class: 'big' }, `${score}/${pool.length}`),
       wrong.length ? h('div', { class: 'row' }, btn(`Retry ${wrong.length} wrong`, () => { history.replaceState({ v: 'quiz', p: { id: p.id, only: wrong } }, ''); render(); }, 'solid')) : h('p', {}, 'Perfect.'),
-      h('div', { class: 'row' }, btn('Again', () => { history.replaceState({ v: 'quiz', p: { id: p.id } }, ''); render(); }), btn('Done', () => history.back()))
+      h('div', { class: 'row' }, btn('Again', () => { history.replaceState({ v: 'quiz', p: { id: p.id, only: p.only || null } }, ''); render(); }), btn('Done', () => history.back()))
     ]);
   }
   draw();
@@ -545,13 +522,14 @@ async function settingsView() {
     items.map(([v, l]) => h('option', { value: v, selected: String(S[key]) === String(v) ? '' : null }, l)))];
   view('Settings', [
     field('Gemini API key (aistudio.google.com/apikey)', 'key', 'password'),
-    field('Vision model', 'model'),
-    field('Voice model', 'ttsModel'),
+    field('Reading model', 'model'),
+    pick('Voice engine', 'engine', [['gemini', 'Gemini (human, slower start)'], ['device', 'Phone voice (instant)']]),
+    field('Gemini voice model', 'ttsModel'),
     pick('Voice', 'voice', ['Kore', 'Puck', 'Charon', 'Aoede', 'Leda', 'Orus', 'Zephyr', 'Sulafat', 'Achird'].map(v => [v, v])),
     pick('Speech speed', 'speed', [0.85, 1, 1.15, 1.25, 1.5, 1.75, 2].map(v => [v, v + '×']), true),
-    pick('Explanations in', 'lang', [['English', 'English'], ['Bangla', 'Bangla'], ['Match', 'Same as question']]),
-    h('div', { class: 'row', style: 'margin-top:16px' }, btn('Test voice', () => Voice.say('Hello! This is how I will sound when I teach you.').catch(e => toast(e.message)))),
-    h('p', { class: 'dim' }, 'Your key stays on this phone and is sent only to Google. New explanations use the language chosen here; old ones stay as they were.')
+    pick('When listening', 'ans', [['yes', 'Read question, then answer'], ['no', 'Read question, pause, show answer']]),
+    h('div', { class: 'row', style: 'margin-top:16px' }, btn('Test voice', () => Voice.say('Hello! This is how I will sound.').catch(e => toast(e.message)))),
+    h('p', { class: 'dim' }, 'Your key stays on this phone and is sent only to Google.')
   ]);
 }
 

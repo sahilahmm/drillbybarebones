@@ -1,0 +1,7 @@
+{
+  "appId": "com.sah.drill",
+  "appName": "Drill",
+  "webDir": "www",
+  "server": { "androidScheme": "https" },
+  "plugins": { "CapacitorHttp": { "enabled": true } }
+}

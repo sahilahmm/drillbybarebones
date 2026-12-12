@@ -1,0 +1,11 @@
+{
+  "name": "drill",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Scan MCQ pages, verify answers online, learn by listening, quiz yourself.",
+  "dependencies": {
+    "@capacitor/android": "^7.0.0",
+    "@capacitor/cli": "^7.0.0",
+    "@capacitor/core": "^7.0.0"
+  }
+}

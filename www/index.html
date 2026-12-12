@@ -106,7 +106,7 @@ function sure(msg) {
 
 /* ---------- settings ---------- */
 let saved = {}; try { saved = JSON.parse(localStorage.getItem('drill.s') || '{}'); } catch (e) {}
-const S = Object.assign({ key: '', model: 'gemini-2.5-flash', ttsModel: 'gemini-2.5-flash-preview-tts', voice: 'Kore', speed: 1.15, lang: 'English' }, saved);
+const S = Object.assign({ key: '', model: 'gemini-3.8-flash', ttsModel: 'gemini-3.8-flash-tts', voice: 'Kore', speed: 1.15, lang: 'English' }, saved);
 const saveS = () => localStorage.setItem('drill.s', JSON.stringify(S));
 
 /* ---------- storage (IndexedDB) ---------- */
@@ -130,16 +130,37 @@ const DB = (() => {
 const sortSets = a => a.sort((x, y) => y.date.localeCompare(x.date) || y.created - x.created);
 
 /* ---------- Gemini ---------- */
-async function gem(model, body, tries = 2) {
+async function listModels() {
+  const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200', { headers: { 'x-goog-api-key': S.key } });
+  if (!r.ok) throw new Error('Cannot list models (' + r.status + ')');
+  return ((await r.json()).models || []).filter(m => (m.supportedGenerationMethods || []).includes('generateContent')).map(m => m.name.replace('models/', ''));
+}
+const ver = n => parseFloat((/gemini-(\d+(?:\.\d+)?)/.exec(n) || [])[1] || 0);
+function best(names, kind) {
+  const ok = names.filter(n => kind === 'tts'
+    ? /tts/.test(n) && !/lite/.test(n)
+    : /^gemini-[\d.]+-flash(-lite)?$/.test(n) && !/lite/.test(n));
+  const pool = ok.length ? ok : names.filter(n => kind === 'tts' ? /tts/.test(n) : /^gemini-[\d.]+-flash/.test(n) && !/(tts|image|live|audio|native)/.test(n));
+  return pool.sort((x, y) => ver(y) - ver(x) || /preview/.test(x) - /preview/.test(y))[0];
+}
+async function fixModel(kind) {
+  const names = await listModels(), m = best(names, kind);
+  if (!m) throw new Error('No suitable Gemini model found for your key');
+  S[kind === 'tts' ? 'ttsModel' : 'model'] = m; saveS(); toast('Switched to ' + m);
+  return m;
+}
+async function gem(kind, body, tries = 2) {
   if (!S.key) throw new Error('Add your Gemini API key in Settings first.');
-  for (let i = 0; i <= tries; i++) {
+  let fixed = false;
+  for (let i = 0; i <= tries + 1; i++) {
+    const model = S[kind === 'tts' ? 'ttsModel' : 'model'];
     const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
       method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': S.key }, body: JSON.stringify(body)
     });
     if (r.ok) return r.json();
     const t = await r.text(); let msg = t; try { msg = JSON.parse(t).error.message; } catch (e) {}
+    if (r.status === 404 && !fixed) { fixed = true; await fixModel(kind); continue; }
     if ((r.status === 503 || r.status === 429) && i < tries) { await sleep(3000 * (i + 1)); continue; }
-    if (r.status === 404) msg += ' (model name may have changed, check Settings)';
     throw new Error(r.status + ': ' + String(msg).slice(0, 260));
   }
 }
@@ -178,9 +199,9 @@ For each question return:
 Ignore page headers, side notes, icons and partial questions cut off at the page edge. The photo may be tilted or curved; read carefully.`;
 
 async function extract(b64) {
-  const j = await gem(S.model, {
+  const j = await gem('vision', {
     contents: [{ parts: [{ inline_data: { mime_type: 'image/jpeg', data: b64 } }, { text: EXTRACT_PROMPT }] }],
-    generationConfig: { temperature: 0.1, responseMimeType: 'application/json', responseSchema: SCHEMA }
+    generationConfig: { responseMimeType: 'application/json', responseSchema: SCHEMA }
   });
   return parseJSON(textOf(j)).questions || [];
 }
@@ -208,9 +229,9 @@ async function verify(b64, qs, onDone) {
     const chunk = qs.slice(i, i + B);
     const payload = chunk.map((q, k) => ({ id: k, context: q.ctx, text: q.text, statements: q.stmts, options: q.opts, book_answer: q.book }));
     try {
-      const j = await gem(S.model, {
+      const j = await gem('vision', {
         contents: [{ parts: [{ inline_data: { mime_type: 'image/jpeg', data: b64 } }, { text: verifyPrompt() + JSON.stringify(payload) }] }],
-        tools: [{ google_search: {} }], generationConfig: { temperature: 0.2 }
+        tools: [{ google_search: {} }]
       });
       for (const r of parseJSON(textOf(j))) {
         const q = chunk[r.id]; if (!q) continue;
@@ -266,7 +287,7 @@ const Voice = {
   async get(text) {
     const k = S.voice + '|' + S.ttsModel + '|' + text;
     if (this.cache.has(k)) return this.cache.get(k);
-    const j = await gem(S.ttsModel, {
+    const j = await gem('tts', {
       contents: [{ parts: [{ text: 'Say this clearly and warmly, like a good teacher explaining to a student, at a natural steady pace: ' + text }] }],
       generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: S.voice } } } }
     });

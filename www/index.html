@@ -110,7 +110,7 @@ function sure(msg) {
 
 /* ---------- settings ---------- */
 let saved = {}; try { saved = JSON.parse(localStorage.getItem('drill.s') || '{}'); } catch (e) {}
-const S = Object.assign({ key: '', model: 'gemini-3.8-flash', ttsModel: 'gemini-3.8-flash-tts', voice: 'Kore', speed: 1.15, engine: 'gemini', ans: 'yes' }, saved);
+const S = Object.assign({ speed: 1.15, ans: 'yes', debug: 'no' }, saved);
 const saveS = () => localStorage.setItem('drill.s', JSON.stringify(S));
 
 /* ---------- storage (IndexedDB) ---------- */
@@ -133,167 +133,389 @@ const DB = (() => {
 })();
 const sortSets = a => a.sort((x, y) => y.date.localeCompare(x.date) || y.created - x.created);
 
-/* ---------- Gemini ---------- */
-async function listModels() {
-  const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200', { headers: { 'x-goog-api-key': S.key } });
-  if (!r.ok) throw new Error('Cannot list models (' + r.status + ')');
-  return ((await r.json()).models || []).filter(m => (m.supportedGenerationMethods || []).includes('generateContent')).map(m => m.name.replace('models/', ''));
-}
-const ver = n => parseFloat((/gemini-(\d+(?:\.\d+)?)/.exec(n) || [])[1] || 0);
-function best(names, kind) {
-  const ok = names.filter(n => kind === 'tts'
-    ? /tts/.test(n) && !/lite/.test(n)
-    : /^gemini-[\d.]+-flash(-lite)?$/.test(n) && !/lite/.test(n));
-  const pool = ok.length ? ok : names.filter(n => kind === 'tts' ? /tts/.test(n) : /^gemini-[\d.]+-flash/.test(n) && !/(tts|image|live|audio|native)/.test(n));
-  return pool.sort((x, y) => ver(y) - ver(x) || /preview/.test(x) - /preview/.test(y))[0];
-}
-async function fixModel(kind) {
-  const names = await listModels(), m = best(names, kind);
-  if (!m) throw new Error('No suitable Gemini model found for your key');
-  S[kind === 'tts' ? 'ttsModel' : 'model'] = m; saveS(); toast('Switched to ' + m);
-  return m;
-}
-async function gem(kind, body, tries = 2) {
-  if (!S.key) throw new Error('Add your Gemini API key in Settings first.');
-  let fixed = false;
-  for (let i = 0; i <= tries + 2; i++) {
-    const model = S[kind === 'tts' ? 'ttsModel' : 'model'];
-    let r;
-    try {
-      r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': S.key }, body: JSON.stringify(body)
-      });
-    } catch (e) {
-      if (i < tries) { await sleep(1200); continue; }
-      throw new Error('Network error: ' + e.message);
+/* ENGINE START */
+const med = a => { if (!a.length) return 0; const s = a.slice().sort((x, y) => x - y); return s[s.length >> 1]; };
+
+/* ----- answer circles (black discs with a white letter) ----- */
+function findCircles(g, w, h) {
+  const T = 105, N = w * h, seen = new Uint8Array(N), out = [], stack = new Int32Array(N);
+  const ms = Math.min(w, h), dmin = ms * 0.010, dmax = ms * 0.032;
+  for (let s = 0; s < N; s++) {
+    if (seen[s] || g[s] >= T) continue;
+    let sp = 0, x0 = w, x1 = 0, y0 = h, y1 = 0, area = 0;
+    stack[sp++] = s; seen[s] = 1;
+    while (sp) {
+      const p = stack[--sp], x = p % w, y = (p / w) | 0; area++;
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      if (x > 0 && !seen[p - 1] && g[p - 1] < T) { seen[p - 1] = 1; stack[sp++] = p - 1; }
+      if (x < w - 1 && !seen[p + 1] && g[p + 1] < T) { seen[p + 1] = 1; stack[sp++] = p + 1; }
+      if (y > 0 && !seen[p - w] && g[p - w] < T) { seen[p - w] = 1; stack[sp++] = p - w; }
+      if (y < h - 1 && !seen[p + w] && g[p + w] < T) { seen[p + w] = 1; stack[sp++] = p + w; }
     }
-    if (r.ok) return r.json();
-    const t = await r.text(); let msg = t; try { msg = JSON.parse(t).error.message; } catch (e) {}
-    if (r.status === 404 && !fixed) { fixed = true; await fixModel(kind); continue; }
-    if (r.status === 400 && body.generationConfig && body.generationConfig.thinkingConfig && /think/i.test(msg)) { delete body.generationConfig.thinkingConfig; continue; }
-    if ((r.status === 503 || r.status === 429) && i < tries) { await sleep(2500 * (i + 1)); continue; }
-    throw new Error(r.status + ': ' + String(msg).slice(0, 260));
+    const bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+    if (bw < dmin || bh < dmin || bw > dmax || bh > dmax) continue;
+    const asp = bw / bh; if (asp < 0.7 || asp > 1.35) continue;
+    const fill = area / (bw * bh); if (fill < 0.36 || fill > 0.82) continue;
+    const k = Math.max(2, Math.round(bw * 0.2)); let bad = false;
+    for (const [cx, cy] of [[x0, y0], [x1 - k + 1, y0], [x0, y1 - k + 1], [x1 - k + 1, y1 - k + 1]]) {
+      let d = 0; for (let y = cy; y < cy + k; y++) for (let x = cx; x < cx + k; x++) if (g[y * w + x] < T) d++;
+      if (d / (k * k) > 0.35) { bad = true; break; }
+    }
+    if (bad) continue;
+    out.push({ cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, w: bw, h: bh, x0, y0, x1, y1, letter: null });
   }
-}
-const textOf = j => (j.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('');
-function parseJSON(t) {
-  t = t.replace(/```json|```/g, '').trim();
-  const a = t.search(/[\[{]/); if (a < 0) throw new Error('Model returned no JSON');
-  const open = t[a], close = open === '[' ? ']' : '}';
-  const b = t.lastIndexOf(close); if (b < a) throw new Error('Model returned broken JSON');
-  return JSON.parse(t.slice(a, b + 1));
+  return out;
 }
 
-const SCHEMA = {
-  type: 'OBJECT', properties: { questions: { type: 'ARRAY', items: { type: 'OBJECT', properties: {
-    number: { type: 'INTEGER', nullable: true },
-    kind: { type: 'STRING', enum: ['mcq', 'multi'] },
-    context: { type: 'STRING', nullable: true },
-    text: { type: 'STRING' },
-    statements: { type: 'ARRAY', items: { type: 'STRING' } },
-    options: { type: 'ARRAY', items: { type: 'OBJECT', properties: { key: { type: 'STRING' }, text: { type: 'STRING' } }, required: ['key', 'text'] } },
-    book_answer: { type: 'STRING', nullable: true },
-    figure_box: { type: 'ARRAY', items: { type: 'INTEGER' }, nullable: true }
-  }, required: ['text', 'options'] } } }, required: ['questions']
-};
-const EXTRACT_PROMPT = `This is a photo of a textbook / guide-book page full of multiple choice questions (Bangladesh HSC level). Text may be English, Bangla or both. Keep the text exactly as written; do not translate.
-Extract EVERY complete MCQ on the page, in reading order (left column first, then right column).
-For each question return:
-- number: the printed question number.
-- kind: "multi" if it lists statements i, ii, iii and the options are combinations like "i and ii"; otherwise "mcq".
-- context: shared text for situation-set questions (e.g. "Observe the following diagram and answer questions 135 and 136"), else null.
-- text: the question itself, without the number and without the [college name, year] tag.
-- statements: the i, ii, iii statements without their numerals (empty array if none).
-- options: in order, key is a, b, c or d (the circled letters ⓐ ⓑ ⓒ ⓓ map to a, b, c, d).
-- book_answer: the answer printed in the book. It is the letter inside the black filled circle at the right end of the question's block (right margin of its column). Return a single lowercase letter a/b/c/d, or null if you cannot see it.
-- figure_box: if a diagram or figure belongs to this question (or its shared context), a tight box around it as [ymin, xmin, ymax, xmax] on a 0-1000 scale relative to the whole image, else null.
-Ignore page headers, side notes, icons, 'TOP TIPS' boxes, numbered fact lists that are not MCQs, and partial questions cut off at the page edge. The photo may be tilted or curved; read carefully.`;
-
-async function extract(b64) {
-  const j = await gem('vision', {
-    contents: [{ parts: [{ inline_data: { mime_type: 'image/jpeg', data: b64 } }, { text: EXTRACT_PROMPT }] }],
-    generationConfig: { responseMimeType: 'application/json', responseSchema: SCHEMA, thinkingConfig: { thinkingLevel: 'minimal' } }
-  });
-  return parseJSON(textOf(j)).questions || [];
+/* small ring markers (a) (b) (c) (d) in front of each option */
+function findRings(g, w, h) {
+  const T = 125, N = w * h, seen = new Uint8Array(N), out = [], stack = new Int32Array(N);
+  const ms = Math.min(w, h), dmin = ms * 0.0075, dmax = ms * 0.0135;
+  const inkFrac = (xa, ya, xb, yb) => { xa = Math.max(0, Math.floor(xa)); ya = Math.max(0, Math.floor(ya)); xb = Math.min(w, Math.ceil(xb)); yb = Math.min(h, Math.ceil(yb)); let n = 0, t = 0; for (let y = ya; y < yb; y++) for (let x = xa; x < xb; x++) { t++; if (g[y * w + x] < T) n++; } return t ? n / t : 0; };
+  for (let s = 0; s < N; s++) {
+    if (seen[s] || g[s] >= T) continue;
+    let sp = 0, x0 = w, x1 = 0, y0 = h, y1 = 0, area = 0;
+    stack[sp++] = s; seen[s] = 1;
+    while (sp) {
+      const p = stack[--sp], x = p % w, y = (p / w) | 0; area++;
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      if (x > 0 && !seen[p - 1] && g[p - 1] < T) { seen[p - 1] = 1; stack[sp++] = p - 1; }
+      if (x < w - 1 && !seen[p + 1] && g[p + 1] < T) { seen[p + 1] = 1; stack[sp++] = p + 1; }
+      if (y > 0 && !seen[p - w] && g[p - w] < T) { seen[p - w] = 1; stack[sp++] = p - w; }
+      if (y < h - 1 && !seen[p + w] && g[p + w] < T) { seen[p + w] = 1; stack[sp++] = p + w; }
+    }
+    const bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+    if (bw < dmin || bh < dmin || bw > dmax || bh > dmax) continue;
+    const asp = bw / bh; if (asp < 0.78 || asp > 1.28) continue;
+    const fill = area / (bw * bh); if (fill < 0.22 || fill > 0.7) continue;
+    const d = Math.max(bw, bh);
+    if (inkFrac(x0 - d * 1.5, y0 + bh * 0.15, x0 - 1, y1 - bh * 0.15) > 0.03) continue;   // clear space on the left
+    if (inkFrac(x1 + d * 0.3, y0, x1 + d * 1.4, y1) < 0.05) continue;                      // text follows on the right
+    out.push({ l: x0, r: x1 + 1, tp: y0, b: y1 + 1 });
+  }
+  return out;
 }
 
-const CIRC = { 'ⓐ': 'a', 'ⓑ': 'b', 'ⓒ': 'c', 'ⓓ': 'd', 'Ⓐ': 'a', 'Ⓑ': 'b', 'Ⓒ': 'c', 'Ⓓ': 'd' };
-const norm = a => { a = (a || '').toString().trim(); a = CIRC[a] || a.toLowerCase(); return /^[a-d]$/.test(a) ? a : null; };
+/* read the white letter inside a black disc: returns a 12x16 shape + proportions */
+function letterShape(g, w, h, c) {
+  const r = (c.w + c.h) / 4, R = Math.ceil(r), S = 2 * R + 1, cx = Math.round(c.cx), cy = Math.round(c.cy);
+  const val = new Uint8Array(S * S), inD = new Uint8Array(S * S), vs = [];
+  for (let dy = -R; dy <= R; dy++) for (let dx = -R; dx <= R; dx++) {
+    const i = (dy + R) * S + dx + R, x = cx + dx, y = cy + dy;
+    if (x < 0 || y < 0 || x >= w || y >= h) continue;
+    val[i] = g[y * w + x];
+    if (Math.hypot(dx, dy) <= 0.78 * r) { inD[i] = 1; vs.push(val[i]); }
+  }
+  if (vs.length < 30) return null;
+  vs.sort((a, b) => a - b);
+  const dark = vs[Math.floor(vs.length * 0.08)], bright = vs[Math.floor(vs.length * 0.96)];
+  if (bright - dark < 35) return null;
+  const thr = dark + (bright - dark) * 0.45;
+  const M = new Uint8Array(S * S); for (let i = 0; i < M.length; i++) M[i] = inD[i] && val[i] > thr ? 1 : 0;
+  const lab = new Int32Array(S * S); let best = null, id = 0;
+  for (let s0 = 0; s0 < M.length; s0++) {
+    if (!M[s0] || lab[s0]) continue;
+    id++; const st = [s0], px = []; lab[s0] = id;
+    while (st.length) {
+      const p = st.pop(); px.push(p); const x = p % S, y = (p / S) | 0;
+      for (let ay = -1; ay <= 1; ay++) for (let ax = -1; ax <= 1; ax++) {
+        const nx = x + ax, ny = y + ay; if (nx < 0 || ny < 0 || nx >= S || ny >= S) continue;
+        const q = ny * S + nx; if (M[q] && !lab[q]) { lab[q] = id; st.push(q); }
+      }
+    }
+    if (!best || px.length > best.length) best = px;
+  }
+  if (!best || best.length < 8) return null;
+  let x0 = S, x1 = 0, y0 = S, y1 = 0; for (const p of best) { const x = p % S, y = (p / S) | 0; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  const bw = x1 - x0 + 1, bh = y1 - y0 + 1; if (bw < 3 || bh < 4) return null;
+  const inBest = new Uint8Array(S * S); for (const p of best) inBest[p] = 1;
+  // soft sample of the letter (grayscale above threshold, inside the letter bbox) onto a 12x16 grid
+  const GW = 12, GH = 16, grid = new Float32Array(GW * GH);
+  for (let gy = 0; gy < GH; gy++) for (let gx = 0; gx < GW; gx++) {
+    const sx0 = x0 + gx * bw / GW, sx1 = x0 + (gx + 1) * bw / GW, sy0 = y0 + gy * bh / GH, sy1 = y0 + (gy + 1) * bh / GH;
+    let sum = 0, n = 0;
+    for (let y = Math.floor(sy0); y < Math.ceil(sy1); y++) for (let x = Math.floor(sx0); x < Math.ceil(sx1); x++) {
+      if (x < 0 || y < 0 || x >= S || y >= S) continue; n++;
+      const v = inD[y * S + x] ? Math.max(0, Math.min(1, (val[y * S + x] - dark) / (bright - dark))) : 0; sum += v;
+    }
+    grid[gy * GW + gx] = n ? sum / n : 0;
+  }
+  return { grid, ratio: bh / bw };
+}
+const LETTERS = 'abcd';
+let TEMPLATES = [{"l":"c","f":[0.22,0.44,0.6,0.56,0.23,0.13,0.08,0.14,0.37,0.65,0.92,0.9,0.27,0.53,0.7,0.62,0.13,0.07,0.04,0.07,0.25,0.54,0.89,0.95,0.39,0.67,0.78,0.61,0.02,0.03,0.02,0,0.08,0.31,0.68,0.82,0.45,0.73,0.77,0.54,0,0.04,0.04,0.01,0.02,0.19,0.5,0.64,0.54,0.77,0.72,0.43,0.01,0.05,0.07,0.04,0.03,0.13,0.31,0.39,0.68,0.84,0.68,0.35,0.05,0.07,0.08,0.08,0.07,0.07,0.06,0.07,0.74,0.87,0.69,0.37,0.08,0.06,0.07,0.08,0.1,0.07,0.02,0,0.7,0.85,0.75,0.51,0.12,0.08,0.07,0.09,0.08,0.07,0.03,0.01,0.59,0.8,0.89,0.77,0.22,0.15,0.1,0.13,0.04,0.08,0.08,0.05,0.52,0.76,0.95,0.9,0.27,0.19,0.13,0.15,0.01,0.07,0.11,0.08,0.37,0.69,0.97,0.95,0.46,0.36,0.22,0.2,0.07,0.1,0.14,0.16,0.11,0.44,0.89,1,0.83,0.66,0.42,0.33,0.29,0.31,0.35,0.36,0,0.28,0.78,1,1,0.8,0.51,0.42,0.45,0.5,0.52,0.48,0,0.19,0.59,0.81,1,0.89,0.72,0.66,0.62,0.6,0.51,0.43,0.04,0.07,0.22,0.34,0.75,0.81,0.86,0.86,0.68,0.56,0.33,0.22,0.08,0.05,0.04,0.07,0.51,0.63,0.78,0.82,0.56,0.42,0.17,0.07,1.1]},{"l":"c","f":[0.12,0.28,0.44,0.49,0.44,0.38,0.54,0.57,0.6,0.71,0.86,1,0.19,0.4,0.6,0.59,0.43,0.26,0.31,0.38,0.44,0.79,0.9,1,0.47,0.65,0.83,0.49,0.31,0.12,0.1,0.12,0.14,0.73,0.87,1,0.68,0.78,0.88,0.29,0.19,0.1,0.12,0.06,0.01,0.58,0.79,1,0.84,0.82,0.8,0.15,0.11,0.07,0.15,0.08,0.02,0.3,0.5,0.69,1,0.81,0.61,0.05,0.04,0.03,0.13,0.11,0.09,0.03,0.12,0.21,1,0.76,0.51,0.09,0.05,0.01,0.09,0.12,0.15,0.04,0.04,0.04,1,0.81,0.61,0.1,0.07,0.04,0.04,0.07,0.1,0.11,0.1,0.08,1,0.93,0.86,0.06,0.08,0.11,0.03,0.02,0.02,0.14,0.13,0.13,1,1,1,0,0.08,0.16,0.06,0.03,0,0.1,0.11,0.12,0.96,0.98,1,0.12,0.17,0.22,0.14,0.08,0.02,0.17,0.16,0.14,0.89,0.94,0.99,0.54,0.43,0.33,0.22,0.13,0.04,0.22,0.18,0.13,0.85,0.91,0.97,0.83,0.6,0.37,0.22,0.13,0.04,0.21,0.15,0.09,0.58,0.74,0.9,0.92,0.74,0.55,0.33,0.27,0.21,0.36,0.33,0.31,0.16,0.29,0.42,0.95,0.89,0.83,0.64,0.62,0.59,0.62,0.44,0.27,0,0,0,0.89,0.91,0.93,0.85,0.82,0.8,0.73,0.37,0,1.24]},{"l":"a","f":[0.22,0.23,0.4,0.55,0.61,0.64,0.75,0.83,0.62,0.53,0.31,0.17,0.24,0.37,0.49,0.48,0.56,0.5,0.64,0.84,0.78,0.7,0.4,0.2,0.54,0.71,0.6,0.34,0.26,0.18,0.29,0.48,0.97,0.93,0.56,0.22,0.82,0.91,0.63,0.26,0,0,0.05,0.1,1,1,0.61,0.22,0.83,0.79,0.42,0.1,0.12,0.06,0.09,0.17,0.92,0.96,0.58,0.15,0.67,0.53,0.22,0.05,0.1,0.07,0.08,0.13,0.93,0.96,0.56,0.13,0.29,0.18,0.1,0.13,0.36,0.33,0.23,0.16,0.93,0.96,0.56,0.12,0.06,0.09,0.19,0.25,0.64,0.59,0.38,0.22,0.92,0.96,0.57,0.13,0.23,0.17,0.43,0.75,0.34,0.27,0.1,0,0.81,0.9,0.59,0.18,0.31,0.36,0.44,0.48,0.18,0.16,0.08,0.02,0.79,0.9,0.59,0.18,0.65,0.66,0.4,0.12,0.05,0.06,0.06,0.05,0.77,0.89,0.6,0.2,0.9,0.78,0.34,0.03,0.1,0.07,0.06,0.07,0.77,0.88,0.61,0.22,1,0.89,0.46,0.12,0.17,0.16,0.09,0.03,0.76,0.81,0.58,0.29,0.5,0.67,0.58,0.31,0.32,0.3,0.18,0.09,0.77,0.85,0.7,0.48,0,0.23,0.6,0.75,0.63,0.54,0.3,0.14,0.74,0.87,0.84,0.68,0,0,0.5,1,0.79,0.65,0.32,0.13,0.71,0.85,0.85,0.71,1.2]},{"l":"d","f":[0,0,0,0.01,0.08,0.12,0.12,0.31,0.71,0.94,0.5,0.04,0.07,0.05,0.04,0.04,0.1,0.12,0.06,0.08,0.49,0.89,0.48,0.04,0.1,0.07,0.07,0.09,0.07,0.05,0.11,0.12,0.48,0.9,0.45,0,0.08,0.08,0.08,0.1,0.12,0.13,0.16,0.14,0.48,0.89,0.45,0,0.05,0.08,0.14,0.26,0.37,0.37,0.34,0.34,0.61,0.88,0.46,0,0.05,0.12,0.37,0.58,0.47,0.31,0.39,0.57,0.8,0.87,0.41,0,0.2,0.36,0.64,0.59,0.24,0.09,0.26,0.45,0.7,0.83,0.37,0,0.33,0.58,0.77,0.39,0.1,0.1,0.18,0.28,0.58,0.86,0.42,0.02,0.45,0.69,0.74,0.28,0.14,0.18,0.17,0.23,0.57,0.9,0.48,0.06,0.68,0.82,0.67,0.23,0.15,0.19,0.21,0.25,0.58,0.91,0.48,0.07,0.85,0.92,0.67,0.26,0.13,0.12,0.15,0.18,0.6,0.96,0.5,0.06,0.82,0.9,0.68,0.29,0.11,0.11,0.13,0.13,0.6,0.97,0.49,0.03,0.71,0.84,0.8,0.42,0.13,0.15,0.19,0.18,0.6,0.94,0.46,0.03,0.53,0.76,0.96,0.73,0.38,0.2,0.19,0.24,0.62,0.91,0.5,0.14,0.2,0.35,0.74,0.95,0.75,0.48,0.35,0.26,0.59,0.93,0.69,0.48,0,0,0.24,0.74,0.95,0.83,0.66,0.38,0.54,0.89,0.62,0.36,1.39]},{"l":"c","f":[0.33,0.22,0.39,0.68,0.69,0.45,0.49,0.76,0.83,0.77,0.56,0.42,0.17,0.21,0.52,0.79,0.52,0.32,0.29,0.47,0.74,0.8,0.77,0.68,0.1,0.38,0.74,0.83,0.23,0.13,0.06,0.09,0.38,0.67,0.96,0.97,0.2,0.55,0.83,0.76,0.1,0.07,0.02,0,0.12,0.51,0.95,1,0.83,0.91,0.59,0.18,0.06,0.04,0.06,0.1,0.02,0.27,0.52,0.52,0.7,0.85,0.61,0.23,0.09,0.06,0.07,0.11,0.1,0.24,0.33,0.29,0.71,0.82,0.6,0.26,0.06,0.08,0.11,0.12,0.17,0.16,0.13,0.11,0.84,0.85,0.56,0.24,0,0.08,0.13,0.11,0.17,0.12,0.11,0.17,0.89,0.92,0.55,0.16,0.23,0.12,0.07,0.15,0.06,0.03,0.02,0.05,0.84,0.91,0.68,0.38,0.12,0.09,0.12,0.17,0.13,0.09,0.05,0.05,0.77,0.89,0.89,0.78,0.16,0.13,0.13,0.14,0.14,0.14,0.17,0.22,0.75,0.88,0.98,0.96,0.31,0.2,0.09,0.09,0.09,0.12,0.27,0.39,0.12,0.52,0.96,1,0.85,0.75,0.4,0.16,0.39,0.44,0.62,0.76,0.06,0.3,0.72,0.9,0.93,0.88,0.65,0.48,0.69,0.68,0.69,0.71,0,0.04,0.3,0.52,0.88,0.93,0.93,0.89,0.79,0.7,0.49,0.38,0,0,0.11,0.23,0.76,0.86,0.96,0.97,0.58,0.46,0.22,0.1,1.2]},{"l":"a","f":[0.04,0.18,0.49,0.64,0.64,0.68,0.69,0.67,0.76,0.63,0.26,0.02,0.08,0.33,0.66,0.75,0.35,0.43,0.48,0.45,0.72,0.74,0.5,0.24,0.21,0.5,0.79,0.79,0.03,0.09,0.14,0.12,0.54,0.77,0.76,0.51,0.31,0.54,0.75,0.72,0,0,0,0,0.39,0.7,0.78,0.56,0.35,0.55,0.57,0.4,0.06,0.05,0.06,0.07,0.47,0.73,0.79,0.58,0.18,0.28,0.33,0.28,0.12,0.07,0.04,0.05,0.47,0.74,0.8,0.6,0.01,0.03,0.14,0.21,0.29,0.32,0.28,0.22,0.35,0.67,0.81,0.63,0.01,0.07,0.19,0.27,0.39,0.54,0.55,0.4,0.23,0.61,0.81,0.62,0.05,0.31,0.66,0.74,0.41,0.34,0.14,0,0.28,0.64,0.84,0.68,0.29,0.51,0.59,0.46,0.21,0.18,0.09,0.02,0.3,0.64,0.83,0.67,0.68,0.8,0.54,0.17,0.01,0.04,0.05,0.02,0.34,0.66,0.8,0.61,0.83,0.9,0.57,0.17,0,0.07,0.07,0,0.35,0.68,0.79,0.57,1,1,0.52,0.03,0.16,0.08,0.09,0.18,0.54,0.71,0.77,0.66,0.5,0.75,0.71,0.43,0.22,0.21,0.29,0.37,0.58,0.76,0.8,0.66,0,0.25,0.69,0.88,0.63,0.62,0.49,0.38,0.33,0.61,0.86,0.83,0,0,0.47,0.94,0.97,0.89,0.49,0.19,0.04,0.41,0.89,1,1.2]},{"l":"c","f":[0.1,0.06,0.24,0.45,0.59,0.65,0.77,0.82,0.46,0.36,0.16,0.06,0.12,0.2,0.4,0.54,0.37,0.45,0.55,0.57,0.69,0.61,0.4,0.28,0.2,0.39,0.54,0.5,0.15,0.18,0.22,0.22,0.79,0.82,0.73,0.61,0.24,0.44,0.51,0.37,0.16,0.12,0.1,0.12,0.67,0.79,0.81,0.71,0.54,0.75,0.55,0.14,0.07,0.09,0.1,0.09,0.15,0.42,0.68,0.66,0.77,0.81,0.5,0.14,0.08,0.07,0.06,0.06,0.11,0.25,0.38,0.36,1,0.87,0.44,0.13,0.08,0.09,0.12,0.13,0.14,0.1,0.05,0.03,1,0.87,0.43,0.13,0.08,0.12,0.2,0.23,0.21,0.12,0.02,0,1,0.86,0.46,0.19,0.07,0.13,0.18,0.17,0,0.03,0.05,0.04,1,0.91,0.56,0.29,0.06,0.1,0.13,0.11,0.02,0.05,0.07,0.05,1,0.98,0.75,0.54,0.06,0.05,0.04,0.04,0.07,0.06,0.09,0.13,0.99,1,0.85,0.69,0.07,0.04,0.01,0.02,0.1,0.05,0.1,0.21,0.5,0.73,0.98,1,0.51,0.34,0.15,0.13,0.04,0.25,0.56,0.67,0.25,0.51,0.88,1,0.76,0.6,0.4,0.36,0.29,0.49,0.67,0.65,0,0.14,0.52,0.76,1,0.93,0.83,0.79,0.74,0.72,0.51,0.32,0,0,0.26,0.51,0.99,1,1,1,0.94,0.71,0.24,0,1.2]},{"l":"b","f":[0.28,0.39,0.55,0.34,0.11,0.16,0.18,0.15,0.11,0.07,0.05,0.09,0.42,0.69,0.84,0.36,0.14,0.23,0.16,0.13,0.13,0.1,0.18,0.28,0.31,0.64,0.85,0.39,0.11,0.13,0.09,0.11,0.11,0.11,0.22,0.3,0.36,0.68,0.87,0.39,0.04,0.05,0.1,0.11,0.15,0.17,0.16,0.19,0.33,0.66,0.86,0.38,0.05,0.13,0.23,0.25,0.19,0.12,0.08,0.09,0.29,0.63,0.79,0.35,0.25,0.48,0.63,0.69,0.48,0.15,0.01,0.01,0.32,0.65,0.78,0.48,0.51,0.63,0.76,0.91,0.87,0.52,0.14,0.02,0.31,0.64,0.84,0.52,0.31,0.24,0.34,0.61,0.87,0.86,0.46,0.17,0.27,0.6,0.82,0.36,0.02,0.05,0.09,0.27,0.68,0.95,0.7,0.4,0.26,0.61,0.81,0.33,0.02,0.1,0.11,0.13,0.46,0.85,0.79,0.59,0.28,0.63,0.82,0.34,0.02,0.11,0.13,0.1,0.25,0.7,0.83,0.68,0.28,0.62,0.83,0.34,0.05,0.12,0.12,0.07,0.16,0.64,0.79,0.58,0.21,0.61,0.85,0.35,0.05,0.08,0.06,0.04,0.19,0.68,0.68,0.37,0.22,0.61,0.85,0.35,0.03,0.04,0.08,0.16,0.36,0.72,0.55,0.17,0.33,0.66,0.81,0.32,0.01,0.03,0.09,0.25,0.54,0.65,0.33,0.07,0.19,0.34,0.62,0.5,0.17,0.07,0.13,0.3,0.47,0.35,0.09,0.02,1.39]},{"l":"c","f":[0.01,0.01,0.01,0.64,0.5,0.37,0.21,0.37,0.53,0.64,0.66,0.68,0.04,0.16,0.28,0.71,0.51,0.31,0.1,0.21,0.32,0.6,0.72,0.84,0.24,0.49,0.75,0.66,0.42,0.17,0,0.04,0.08,0.47,0.74,1,0.4,0.68,0.95,0.54,0.31,0.09,0,0.02,0.04,0.39,0.69,1,0.82,0.84,0.86,0.13,0.07,0,0.19,0.18,0.18,0.15,0.32,0.49,0.9,0.88,0.85,0.08,0.06,0.03,0.15,0.15,0.15,0.11,0.18,0.25,0.99,0.92,0.84,0.02,0.04,0.06,0.14,0.15,0.16,0.11,0.09,0.08,1,0.92,0.83,0.01,0.04,0.07,0.16,0.18,0.19,0.15,0.15,0.15,1,0.94,0.88,0.12,0.06,0,0.01,0.06,0.1,0.04,0.05,0.05,1,0.97,0.94,0.28,0.15,0.02,0.02,0.1,0.18,0.13,0.1,0.06,0.93,0.97,1,0.67,0.42,0.16,0.01,0.07,0.13,0.13,0.09,0.05,0.87,0.93,1,0.9,0.59,0.27,0,0,0,0.04,0.03,0.03,0.54,0.77,1,1,0.85,0.71,0.18,0.1,0.01,0.13,0.2,0.26,0.38,0.58,0.78,0.97,0.91,0.85,0.54,0.46,0.39,0.46,0.46,0.45,0.13,0.26,0.39,0.73,0.83,0.93,0.9,0.84,0.78,0.72,0.58,0.44,0.04,0.13,0.22,0.51,0.68,0.85,0.91,0.85,0.79,0.65,0.45,0.25,1.35]},{"l":"a","f":[0.54,0.54,0.54,0.32,0.32,0.32,0.11,0.11,0.11,0.03,0.03,0.03,0.55,0.55,0.55,0.51,0.51,0.51,0.19,0.19,0.19,0.02,0.02,0.02,0.42,0.42,0.42,0.81,0.81,0.81,0.48,0.48,0.48,0.07,0.07,0.07,0.15,0.15,0.15,0.89,0.89,0.89,0.84,0.84,0.84,0.26,0.26,0.26,0.05,0.05,0.05,0.82,0.82,0.82,1,1,1,0.43,0.43,0.43,0.18,0.18,0.18,0.7,0.7,0.7,1,1,1,0.46,0.46,0.46,0.24,0.24,0.24,0.6,0.6,0.6,1,1,1,0.4,0.4,0.4,0.21,0.21,0.21,0.57,0.57,0.57,1,1,1,0.34,0.34,0.34,0.05,0.05,0.05,0.67,0.67,0.67,1,1,1,0.15,0.15,0.15,0.03,0.03,0.03,0.63,0.63,0.63,1,1,1,0.2,0.2,0.2,0.06,0.06,0.06,0.68,0.68,0.68,1,1,1,0.26,0.26,0.26,0.15,0.15,0.15,0.78,0.78,0.78,0.99,0.99,0.99,0.29,0.29,0.29,0.22,0.22,0.22,0.78,0.78,0.78,0.99,0.99,0.99,0.46,0.46,0.46,0.21,0.21,0.21,0.66,0.66,0.66,0.97,0.97,0.97,0.64,0.64,0.64,0.08,0.08,0.08,0.42,0.42,0.42,0.7,0.7,0.7,0.47,0.47,0.47,0.01,0.01,0.01,0.27,0.27,0.27,0.47,0.47,0.47,0.27,0.27,0.27,1.98]},{"l":"a","f":[0.47,0.47,0.47,0.43,0.43,0.43,0.23,0.23,0.23,0.09,0.09,0.09,0.59,0.59,0.59,0.59,0.59,0.59,0.42,0.42,0.42,0.23,0.23,0.23,0.61,0.61,0.61,0.86,0.86,0.86,0.77,0.77,0.77,0.46,0.46,0.46,0.5,0.5,0.5,0.97,0.97,0.97,0.92,0.92,0.92,0.55,0.55,0.55,0.31,0.31,0.31,0.91,0.91,0.91,0.96,0.96,0.96,0.59,0.59,0.59,0.08,0.08,0.08,0.76,0.76,0.76,1,1,1,0.68,0.68,0.68,0.03,0.03,0.03,0.66,0.66,0.66,1,1,1,0.72,0.72,0.72,0.09,0.09,0.09,0.72,0.72,0.72,1,1,1,0.75,0.75,0.75,0.21,0.21,0.21,0.69,0.69,0.69,1,1,1,0.76,0.76,0.76,0.27,0.27,0.27,0.59,0.59,0.59,1,1,1,0.76,0.76,0.76,0.22,0.22,0.22,0.6,0.6,0.6,1,1,1,0.77,0.77,0.77,0.22,0.22,0.22,0.67,0.67,0.67,1,1,1,0.81,0.81,0.81,0.27,0.27,0.27,0.72,0.72,0.72,1,1,1,0.82,0.82,0.82,0.23,0.23,0.23,0.67,0.67,0.67,0.98,0.98,0.98,0.85,0.85,0.85,0.1,0.1,0.1,0.54,0.54,0.54,0.98,0.98,0.98,0.92,0.92,0.92,0.02,0.02,0.02,0.47,0.47,0.47,1,1,1,0.96,0.96,0.96,1.98]},{"l":"d","f":[0.57,0.57,0.57,0.57,0.5,0.5,0.5,0.5,0.29,0.29,0.29,0.29,0.57,0.57,0.57,0.57,0.5,0.5,0.5,0.5,0.29,0.29,0.29,0.29,0.57,0.57,0.57,0.57,0.5,0.5,0.5,0.5,0.29,0.29,0.29,0.29,0.79,0.79,0.79,0.79,0.7,0.7,0.7,0.7,0.53,0.53,0.53,0.53,1,1,1,1,0.9,0.9,0.9,0.9,0.78,0.78,0.78,0.78,1,1,1,1,0.9,0.9,0.9,0.9,0.78,0.78,0.78,0.78,1,1,1,1,0.94,0.94,0.94,0.94,0.81,0.81,0.81,0.81,1,1,1,1,0.98,0.98,0.98,0.98,0.84,0.84,0.84,0.84,1,1,1,1,0.98,0.98,0.98,0.98,0.84,0.84,0.84,0.84,0.5,0.5,0.5,0.5,0.96,0.96,0.96,0.96,0.52,0.52,0.52,0.52,0,0,0,0,0.94,0.94,0.94,0.94,0.2,0.2,0.2,0.2,0,0,0,0,0.94,0.94,0.94,0.94,0.2,0.2,0.2,0.2,0,0,0,0,0.94,0.94,0.94,0.94,0.1,0.1,0.1,0.1,0,0,0,0,0.95,0.95,0.95,0.95,0.01,0.01,0.01,0.01,0,0,0,0,0.95,0.95,0.95,0.95,0.01,0.01,0.01,0.01,0,0,0,0,0.95,0.95,0.95,0.95,0.01,0.01,0.01,0.01,1.5]},{"l":"b","f":[0,0,0,0,1,1,1,1,0.62,0.62,0.62,0.62,0.16,0.16,0.16,0.16,1,1,1,1,0.61,0.61,0.61,0.61,0.29,0.29,0.29,0.29,1,1,1,1,0.6,0.6,0.6,0.6,0.31,0.31,0.31,0.31,1,1,1,1,0.6,0.6,0.6,0.6,0.32,0.32,0.32,0.32,1,1,1,1,0.65,0.65,0.65,0.65,0.36,0.36,0.36,0.36,0.97,0.97,0.97,0.97,0.69,0.69,0.69,0.69,0.39,0.39,0.39,0.39,0.97,0.97,0.97,0.97,0.68,0.68,0.68,0.68,0.37,0.37,0.37,0.37,0.98,0.98,0.98,0.98,0.69,0.69,0.69,0.69,0.42,0.42,0.42,0.42,0.98,0.98,0.98,0.98,0.7,0.7,0.7,0.7,0.42,0.42,0.42,0.42,0.99,0.99,0.99,0.99,0.71,0.71,0.71,0.71,0.36,0.36,0.36,0.36,0.99,0.99,0.99,0.99,0.66,0.66,0.66,0.66,0.36,0.36,0.36,0.36,1,1,1,1,0.63,0.63,0.63,0.63,0.38,0.38,0.38,0.38,0.99,0.99,0.99,0.99,0.63,0.63,0.63,0.63,0.41,0.41,0.41,0.41,0.95,0.95,0.95,0.95,0.65,0.65,0.65,0.65,0.22,0.22,0.22,0.22,0.91,0.91,0.91,0.91,0.82,0.82,0.82,0.82,0,0,0,0,0.89,0.89,0.89,0.89,0.95,0.95,0.95,0.95,1.98]},{"l":"d","f":[0.1,0.1,0.01,0.01,0.18,0.18,0.18,0.18,0.96,0.96,0.77,0.77,0.11,0.11,0.09,0.09,0.09,0.09,0.19,0.19,0.98,0.98,0.77,0.77,0.09,0.09,0.15,0.15,0,0,0.16,0.16,0.96,0.96,0.81,0.81,0.06,0.06,0.09,0.09,0.11,0.11,0.14,0.14,0.96,0.96,0.88,0.88,0.31,0.31,0.31,0.31,0.36,0.36,0.3,0.3,0.97,0.97,0.9,0.9,0.38,0.38,0.42,0.42,0.37,0.37,0.63,0.63,0.97,0.97,0.84,0.84,0.11,0.11,0.14,0.14,0.11,0.11,0.7,0.7,0.97,0.97,0.8,0.8,0.05,0.05,0.01,0.01,0,0,0.33,0.33,0.97,0.97,0.79,0.79,0.12,0.12,0.05,0.05,0.02,0.02,0.09,0.09,0.99,0.99,0.8,0.8,0.11,0.11,0.08,0.08,0.05,0.05,0.14,0.14,0.99,0.99,0.82,0.82,0.07,0.07,0.08,0.08,0.04,0.04,0.14,0.14,0.98,0.98,0.85,0.85,0.09,0.09,0.14,0.14,0.03,0.03,0.12,0.12,0.98,0.98,0.85,0.85,0.09,0.09,0.14,0.14,0.04,0.04,0.14,0.14,1,1,0.79,0.79,0.09,0.09,0.09,0.09,0.08,0.08,0.19,0.19,0.98,0.98,0.79,0.79,0.34,0.34,0.28,0.28,0.23,0.23,0.26,0.26,0.94,0.94,0.9,0.9,0.55,0.55,0.47,0.47,0.33,0.33,0.3,0.3,0.93,0.93,0.95,0.95,1.98]},{"l":"b","f":[0,0.5,0.68,0.2,0.05,0.07,0,0,0.07,0.13,0.08,0.04,0.41,0.7,0.67,0.17,0.04,0.06,0,0.01,0.09,0.14,0.07,0.03,0.77,0.88,0.64,0.19,0.09,0.09,0.06,0.06,0.08,0.13,0.15,0.14,0.73,0.86,0.71,0.26,0.09,0.1,0.11,0.14,0.1,0.08,0.15,0.17,0.74,0.87,0.7,0.25,0.23,0.36,0.51,0.54,0.41,0.19,0.11,0.11,0.77,0.87,0.67,0.44,0.58,0.66,0.78,0.83,0.8,0.58,0.3,0.16,0.79,0.87,0.84,0.7,0.51,0.35,0.32,0.4,0.74,0.89,0.54,0.3,0.79,0.88,0.85,0.49,0.14,0.02,0.04,0.05,0.34,0.8,0.75,0.55,0.76,0.86,0.66,0.21,0.04,0.03,0.07,0.05,0.08,0.57,0.93,0.85,0.7,0.83,0.54,0.1,0.07,0.05,0.02,0.04,0.04,0.46,0.94,0.97,0.75,0.87,0.52,0.05,0.06,0.06,0.03,0.08,0.08,0.4,0.87,0.96,0.87,0.92,0.54,0.08,0.07,0.1,0.11,0.13,0.08,0.44,0.85,0.83,0.92,0.94,0.57,0.11,0.07,0.09,0.12,0.08,0.08,0.54,0.71,0.46,0.94,0.96,0.58,0.13,0.09,0.11,0.06,0.09,0.27,0.62,0.47,0.13,0.48,0.73,0.65,0.29,0.24,0.23,0.08,0.15,0.44,0.58,0.28,0.04,0,0.5,0.73,0.44,0.36,0.3,0.1,0.17,0.43,0.5,0.22,0.06,1.35]},{"l":"d","f":[0.03,0.03,0.36,0.68,0.74,0.79,0.79,0.4,0,0,0,0,0.03,0.03,0.16,0.28,0.28,0.28,0.28,0.62,0.97,0.93,0.89,0.89,0.15,0.15,0.11,0.06,0.19,0.31,0.31,0.64,0.97,0.95,0.93,0.93,0.28,0.28,0.15,0.02,0.12,0.23,0.23,0.59,0.96,0.93,0.9,0.9,0.38,0.38,0.29,0.19,0.12,0.04,0.04,0.49,0.94,0.97,1,1,0.6,0.6,0.67,0.74,0.68,0.62,0.62,0.77,0.91,0.89,0.87,0.87,0.07,0.07,0.15,0.23,0.52,0.81,0.81,0.9,0.99,0.97,0.95,0.95,0,0,0.02,0.05,0.18,0.31,0.31,0.65,1,0.97,0.93,0.93,0,0,0.01,0.01,0.06,0.11,0.11,0.55,0.99,0.94,0.89,0.89,0.08,0.08,0.09,0.09,0.13,0.17,0.17,0.58,1,0.95,0.91,0.91,0.11,0.11,0.09,0.08,0.16,0.23,0.23,0.61,0.99,0.93,0.87,0.87,0.08,0.08,0.07,0.05,0.08,0.1,0.1,0.55,1,0.92,0.84,0.84,0.06,0.06,0.08,0.09,0.05,0,0,0.5,1,0.88,0.76,0.76,0,0,0.01,0.02,0.06,0.09,0.09,0.54,0.99,0.85,0.71,0.71,0.04,0.04,0.02,0,0.19,0.38,0.38,0.67,0.96,0.92,0.87,0.87,0.77,0.77,0.73,0.68,0.47,0.25,0.25,0.6,0.95,0.93,0.92,0.92,1.98]},{"l":"c","f":[0.03,0.12,0.34,0.46,0.1,0.07,0.19,0.33,0.92,0.96,0.79,0.59,0.07,0.25,0.46,0.5,0.05,0.04,0.14,0.25,0.66,0.83,0.85,0.71,0.36,0.59,0.62,0.42,0,0.04,0.08,0.08,0.3,0.61,0.86,0.8,0.6,0.8,0.65,0.3,0,0.09,0.09,0,0.18,0.52,0.8,0.76,0.75,0.86,0.57,0.15,0.02,0.07,0.1,0.09,0.1,0.28,0.45,0.44,0.93,0.96,0.51,0.03,0.08,0.08,0.09,0.11,0.05,0.07,0.09,0.1,0.98,0.99,0.53,0.06,0.13,0.11,0.06,0.04,0.1,0.09,0.09,0.09,0.99,0.99,0.55,0.1,0.14,0.13,0.1,0.07,0.05,0.04,0.04,0.05,0.93,0.97,0.62,0.24,0.09,0.11,0.12,0.11,0.06,0.03,0.02,0.03,0.86,0.93,0.67,0.33,0.05,0.07,0.11,0.13,0.11,0.06,0.03,0.06,0.76,0.88,0.78,0.56,0.09,0.07,0.06,0.06,0.07,0.03,0.1,0.2,0.45,0.66,0.86,0.86,0.29,0.22,0.13,0.11,0.13,0.2,0.39,0.5,0.24,0.49,0.84,0.95,0.45,0.37,0.25,0.21,0.24,0.4,0.61,0.67,0.16,0.36,0.73,0.91,0.72,0.68,0.61,0.58,0.56,0.67,0.71,0.65,0.04,0.11,0.41,0.63,0.92,0.95,0.94,0.91,0.78,0.64,0.41,0.31,0,0,0.19,0.38,0.86,0.9,0.9,0.86,0.67,0.34,0,0,1.1]},{"l":"b","f":[0.31,0.4,0.54,0.34,0.07,0.06,0.05,0.03,0.02,0.03,0.05,0.06,0.53,0.76,0.88,0.45,0.07,0.01,0.09,0.05,0.03,0.04,0.07,0.11,0.45,0.7,0.84,0.44,0.07,0,0.08,0.05,0.04,0.08,0.09,0.11,0.43,0.69,0.78,0.4,0.11,0.02,0.04,0.03,0.04,0.07,0.1,0.12,0.52,0.76,0.73,0.32,0.16,0.14,0.23,0.25,0.22,0.09,0.07,0.13,0.53,0.76,0.73,0.41,0.42,0.49,0.68,0.7,0.67,0.39,0.16,0.14,0.48,0.74,0.83,0.61,0.49,0.44,0.53,0.61,0.81,0.81,0.44,0.21,0.49,0.75,0.83,0.48,0.21,0.13,0.13,0.18,0.46,0.84,0.76,0.54,0.49,0.74,0.76,0.31,0.1,0.11,0.08,0.05,0.15,0.56,0.86,0.87,0.58,0.78,0.7,0.22,0.07,0.1,0.09,0.06,0.07,0.39,0.82,0.96,0.55,0.78,0.69,0.21,0.05,0.06,0.08,0.1,0.11,0.36,0.81,0.98,0.47,0.74,0.71,0.23,0.05,0.05,0.12,0.17,0.15,0.35,0.74,0.89,0.52,0.76,0.73,0.25,0.08,0.11,0.19,0.18,0.11,0.33,0.71,0.81,0.55,0.77,0.72,0.24,0.06,0.09,0.13,0.09,0.07,0.41,0.71,0.68,0.45,0.7,0.71,0.25,0.03,0.03,0.03,0.06,0.27,0.61,0.56,0.35,0.19,0.33,0.57,0.47,0.23,0.19,0.04,0.18,0.5,0.57,0.26,0.07,1.53]},{"l":"d","f":[0.08,0.08,0.08,0.32,0.32,0.32,0.93,0.93,0.93,0.96,0.96,0.96,0.04,0.04,0.04,0.08,0.08,0.08,0.92,0.92,0.92,0.99,0.99,0.99,0.09,0.09,0.09,0.01,0.01,0.01,0.99,0.99,0.99,1,1,1,0.16,0.16,0.16,0,0,0,0.97,0.97,0.97,0.96,0.96,0.96,0.36,0.36,0.36,0.25,0.25,0.25,0.95,0.95,0.95,0.88,0.88,0.88,0.51,0.51,0.51,0.59,0.59,0.59,0.98,0.98,0.98,0.81,0.81,0.81,0.28,0.28,0.28,0.52,0.52,0.52,1,1,1,0.81,0.81,0.81,0.06,0.06,0.06,0.27,0.27,0.27,0.99,0.99,0.99,0.84,0.84,0.84,0.1,0.1,0.1,0.14,0.14,0.14,0.93,0.93,0.93,0.79,0.79,0.79,0.13,0.13,0.13,0.08,0.08,0.08,0.94,0.94,0.94,0.78,0.78,0.78,0.07,0.07,0.07,0.09,0.09,0.09,0.98,0.98,0.98,0.77,0.77,0.77,0.05,0.05,0.05,0.12,0.12,0.12,0.97,0.97,0.97,0.72,0.72,0.72,0.04,0.04,0.04,0.12,0.12,0.12,0.98,0.98,0.98,0.76,0.76,0.76,0.02,0.02,0.02,0.14,0.14,0.14,0.95,0.95,0.95,0.77,0.77,0.77,0.13,0.13,0.13,0.27,0.27,0.27,0.96,0.96,0.96,0.83,0.83,0.83,0.32,0.32,0.32,0.39,0.39,0.39,0.97,0.97,0.97,0.86,0.86,0.86,1.98]}]; // labeled examples of the book's answer letters
+function featOf(sh) { const f = Array.from(sh.grid); f.push(Math.min(2.2, sh.ratio) * 0.9); return f; }
+function classifyLetter(g, w, h, c, loo) {
+  const sh = letterShape(g, w, h, c); if (!sh) return null;
+  const f = featOf(sh); let bestD = 1e9, bl = null;
+  for (const t of TEMPLATES) {
+    if (loo && t === loo) continue;
+    let d = 0; for (let i = 0; i < f.length; i++) { const e = f[i] - t.f[i]; d += e * e; }
+    if (d < bestD) { bestD = d; bl = t.l; }
+  }
+  return bl;
+}
 
-/* ---------- image ---------- */
+/* ----- page layout -> questions ----- */
+const NUM_RE = /^(\d{1,3})[.)]/;
+const ROMAN_RE = /^(i{1,3}|iv|v)[.)]$/i;
+const STRONG_MARK = t => /^[\(\[]?[@©®]{1,2}\)?$/.test(t) || /[Ⓐ-ⓩ①-⑳]/.test(t) || /^[\(\[][a-dA-D][\)\]]$/.test(t) || /^[a-dA-D]\)$/.test(t);
+const clean = s => s.replace(/\[[^\]]*\]/g, ' ').replace(/\((Knowledge|Comprehension|Application|Higher Ability|Higher Order|Analysis)\)/gi, ' ').replace(/[▶►★■●]/g, ' ').replace(/\s+/g, ' ').trim();
+
+function deskew(words, W, H) {
+  const byLine = new Map(); for (const w of words) { (byLine.get(w.ln) || byLine.set(w.ln, []).get(w.ln)).push(w); }
+  const slopes = [];
+  for (const ws of byLine.values()) {
+    if (ws.length < 4) continue; const xs = ws.map(w => (w.l + w.r) / 2), ys = ws.map(w => (w.tp + w.b) / 2);
+    const mx = xs.reduce((a, b) => a + b) / xs.length, my = ys.reduce((a, b) => a + b) / ys.length;
+    let sxy = 0, sxx = 0; for (let i = 0; i < xs.length; i++) { sxy += (xs[i] - mx) * (ys[i] - my); sxx += (xs[i] - mx) ** 2; }
+    if (sxx > (0.15 * W) ** 2 * 0.5) slopes.push(sxy / sxx);
+  }
+  const phi = Math.atan(med(slopes)), cosP = Math.cos(phi), sinP = Math.sin(phi), ox = W / 2, oy = H / 2;
+  const rot = (x, y) => [ox + (x - ox) * cosP + (y - oy) * sinP, oy - (x - ox) * sinP + (y - oy) * cosP];
+  const unrot = (x, y) => [ox + (x - ox) * cosP - (y - oy) * sinP, oy + (x - ox) * sinP + (y - oy) * cosP];
+  for (const w of words) { const [x, y] = rot((w.l + w.r) / 2, (w.tp + w.b) / 2); w.x = x; w.y = y; w.hw = (w.r - w.l) / 2; w.hh = (w.b - w.tp) / 2; w.l2 = x - w.hw; w.r2 = x + w.hw; w.t2 = y - w.hh; w.b2 = y + w.hh; }
+  return { phi, rot, unrot };
+}
+
+function parsePage(words, circles, W, H, gray, opts = {}) {
+  words = words.filter(w => w.t && w.t.trim()).map(w => ({ ...w, t: w.t.trim() }));
+  { const sp = []; for (const w of words) { // a circled letter glued to its text: split it off
+      if (w.t.length > 1 && /^[\u24B6-\u24E9]/.test(w.t)) { const cw = (w.r - w.l) / w.t.length; sp.push({ ...w, t: w.t[0], r: w.l + cw }); sp.push({ ...w, t: w.t.slice(1), l: w.l + cw }); } else sp.push(w); }
+    words = sp; }
+  if (!words.length) return { qs: [], skipped: [], notes: ['no text found'] };
+  const { rot, unrot } = deskew(words, W, H);
+  for (const c of circles) { const [x, y] = rot(c.cx, c.cy); c.x = x; c.y = y; }
+  // drop words sitting on answer circles
+  words = words.filter(w => !circles.some(c => Math.abs(w.x - c.x) < c.w * 0.75 && Math.abs(w.y - c.y) < c.h * 0.75));
+  const mh = med(words.map(w => w.hh * 2)) || 14;
+
+  // columns from question-number tokens
+  const cand = words.filter(w => NUM_RE.test(w.t) && !words.some(o => o !== w && Math.abs(o.y - w.y) < mh * 0.5 && w.l2 - o.r2 > 0 && w.l2 - o.r2 < mh * 1.2));
+  cand.sort((a, b) => a.l2 - b.l2);
+  const groups = []; for (const c of cand) { const g = groups[groups.length - 1]; if (g && c.l2 - g.last < 0.05 * W) { g.m.push(c); g.last = c.l2; } else groups.push({ m: [c], last: c.l2 }); }
+  let starts = groups.filter(g => g.m.length >= 2).map(g => med(g.m.map(c => c.l2)));
+  if (!starts.length && groups.length) starts = [med(groups[0].m.map(c => c.l2))];
+  if (!starts.length) return { qs: [], skipped: [], notes: ['no question numbers found'] };
+  const tol = 0.04 * W;
+  const colOf = x => { let k = 0; for (let i = 0; i < starts.length; i++) if (starts[i] <= x + tol) k = i; return k; };
+  const colRight = k => (k + 1 < starts.length ? starts[k + 1] - 0.03 * W : W);
+
+  const qs = [], skipped = [], notes = [], allB = [];
+  const ctxMap = {}, figMap = {}; // question number -> context text / figure
+
+  const inkBox = (xa, ya, xb, yb) => { // axis-aligned box in ORIGINAL coords covering the rotated region
+    const pts = [unrot(xa, ya), unrot(xb, ya), unrot(xa, yb), unrot(xb, yb)];
+    return [Math.min(...pts.map(p => p[0])), Math.min(...pts.map(p => p[1])), Math.max(...pts.map(p => p[0])), Math.max(...pts.map(p => p[1]))];
+  };
+  const figureIn = (k, ya, yb) => {
+    if (!gray) return null;
+    let [x0, y0, x1, y1] = inkBox(starts[k] - 0.01 * W, ya, colRight(k) - 0.02 * W, yb);
+    x0 = Math.max(0, Math.floor(x0)); y0 = Math.max(0, Math.floor(y0)); x1 = Math.min(W - 1, Math.ceil(x1)); y1 = Math.min(H - 1, Math.ceil(y1));
+    let n = 0, mnx = W, mxx = 0, mny = H, mxy = 0;
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) if (gray[y * W + x] < 140) { n++; if (x < mnx) mnx = x; if (x > mxx) mxx = x; if (y < mny) mny = y; if (y > mxy) mxy = y; }
+    if (n < (x1 - x0) * (y1 - y0) * 0.012 || mxx - mnx < 0.08 * W || mxy - mny < 0.015 * H) return null;
+    const p = 8; return [Math.max(0, mnx - p), Math.max(0, mny - p), Math.min(W - 1, mxx + p), Math.min(H - 1, mxy + p)];
+  };
+
+  for (let k = 0; k < starts.length; k++) {
+    const cw = words.filter(w => colOf(w.l2) === k).sort((a, b) => a.y - b.y);
+    const rows = []; for (const w of cw) { const r = rows[rows.length - 1]; if (r && Math.abs(w.y - r.y) < mh * 0.55) { r.w.push(w); r.y = (r.y * (r.w.length - 1) + w.y) / r.w.length; } else rows.push({ w: [w], y: w.y }); }
+    for (const r of rows) { r.w.sort((a, b) => a.x - b.x); r.top = Math.min(...r.w.map(w => w.t2)); r.bot = Math.max(...r.w.map(w => w.b2)); r.left = r.w[0].l2; }
+    // split rows into blocks at number rows
+    const blocks = []; let cur = null, pendFig = null;
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i], prev = rows[i - 1], f = r.w[0], m = NUM_RE.exec(f.t);
+      const isNum = m && Math.abs(f.l2 - starts[k]) < tol * 1.2;
+      let fig = null;
+      if (prev && r.top - prev.bot > mh * 3) fig = figureIn(k, prev.bot, r.top);
+      if (isNum) {
+        cur = { n: +m[1], rows: [{ ...r, w: m[0].length < f.t.length ? [{ ...f, t: f.t.slice(m[0].length) }, ...r.w.slice(1)] : r.w.slice(1) }], numRow: r, fig: pendFig || (fig && fig), tail: [] };
+        if (fig && pendFig == null) cur.fig = fig; pendFig = null; blocks.push(cur);
+      } else if (cur) {
+        if (fig) { if (cur.opts) pendFig = fig; else if (!cur.fig) cur.fig = fig; else pendFig = fig; }
+        cur.rows.push(r);
+      }
+    }
+    for (const b of blocks) {
+      const rs = b.rows.filter(r => r.w.length);
+      b.top = b.numRow.top; b.col = k; b.bot = rs.length ? rs[rs.length - 1].bot : b.numRow.bot; allB.push(b);
+      const ws = []; rs.forEach((r, ri) => r.w.forEach(w => ws.push({ w, ri })));
+      // markers (first four strong ones in reading order)
+      let marks = ws.filter(x => STRONG_MARK(x.w.t) && x.w.hw * 2 < x.w.hh * 2 * 2.6 && x.w.l2 < colRight(k));
+      if (marks.length < 4) { // weak pass: a/b/c/d letters, small, in sequence
+        const found = []; let exp = 0;
+        for (const x of ws) { if (exp < 4 && (STRONG_MARK(x.w.t) || (x.w.t.toLowerCase() === 'abcd'[exp] && x.w.hw * 2 < x.w.hh * 2 * 1.7 && found.length === exp && ws.indexOf(x) > 1 && rs[x.ri].w.indexOf(x.w) >= 0 && (rs[x.ri].w.indexOf(x.w) === 0 || (x.w.l2 - rs[x.ri].w[rs[x.ri].w.indexOf(x.w) - 1].r2) > mh * 0.8)))) { found.push(x); exp++; } }
+        if (found.length === 4) marks = found;
+      }
+      marks = marks.slice(0, 4);
+      let gridOpts = null;
+      if (marks.length < 4) { // fallback: 2x2 option grid found purely from layout
+        const colW = colRight(k) - starts[k], segs = r => { const out = []; let c = []; r.w.forEach((w, i) => { if (i && w.l2 - r.w[i - 1].r2 > mh * 1.6) { out.push(c); c = []; } c.push(w); }); out.push(c); return out; };
+        for (let ri = 1; ri + 1 < rs.length && !gridOpts; ri++) {
+          const s1 = segs(rs[ri]), s2 = segs(rs[ri + 1]);
+          const midOk = sg => sg.length === 2 && sg[1][0].l2 > starts[k] + colW * 0.3 && sg[1][0].l2 < starts[k] + colW * 0.7;
+          if (midOk(s1) && midOk(s2) && rs[ri + 1].top - rs[ri].bot < mh * 1.2) {
+            const strip = sg => { const t = sg.slice(); if (t.length > 1 && (t[0].t.length <= 2 && !/[A-Za-z0-9]{2}/.test(t[0].t) || /^[@©®]/.test(t[0].t))) t.shift(); return t.map(w => w.t).join(' '); };
+            gridOpts = { rows: [ri, ri + 1], o: [strip(s1[0]), strip(s1[1]), strip(s2[0]), strip(s2[1])], words: [...s1.flat(), ...s2.flat()] };
+          }
+        }
+      }
+      if (gridOpts) {
+        const first = gridOpts.rows[0], stemWords = []; rs.slice(0, first).forEach(r => stemWords.push(r.w));
+        const stemRows2 = rs.slice(0, first).filter(r => r.w.length).map(r => ({ w: r.w, left: r.w[0].l2 }));
+        const stm = [], st0 = [], st1 = []; let inS = false, sl = 0, sLeft = stemRows2.length ? stemRows2[0].left : 0;
+        for (const r of stemRows2) { const f0 = r.w[0];
+          if (ROMAN_RE.test(f0.t)) { inS = true; sl = r.w[1] ? r.w[1].l2 : f0.r2; stm.push(r.w.slice(1).map(w => w.t).join(' ')); }
+          else if (inS && Math.abs(r.left - sl) < Math.abs(r.left - sLeft) && st1.length === 0) stm[stm.length - 1] += ' ' + r.w.map(w => w.t).join(' ');
+          else (inS ? st1 : st0).push(r.w.map(w => w.t).join(' ')); }
+        b.opts = gridOpts.o.map((t, i) => ({ k: 'abcd'[i], t: clean(t) }));
+        b.text = clean([...st0, ...st1].filter(t => !/^fig[-:\s.]*[a-z]?$/i.test(t.trim())).join(' ')); b.stmts = stm.map(clean);
+        const lastR = rs[gridOpts.rows[1]];
+        b.trail = clean(rs.slice(gridOpts.rows[1] + 1).map(r => r.w.map(w => w.t).join(' ')).join(' '));
+        b.top = b.numRow.top; b.bot = lastR.bot; b.col = k;
+        if (/(observe|answer|read the following|see the following|following (diagram|passage|figure)|notice the)/i.test(b.trail) && /\d{2,3}/.test(b.trail)) {
+          const c = b.trail.replace(/^.*?(Situation Set Based Questions and Answers|Multiple Completion Based Questions and Answers|General Multiple Choice Questions and Answers)\s*/i, '');
+          (c.match(/\b\d{2,3}\b/g) || []).map(Number).slice(0, 4).forEach(n => { ctxMap[n] = c; });
+        }
+        if (b.fig) b.figBox = b.fig;
+        continue;
+      }
+      if (marks.length < 4) { skipped.push(b.n); continue; }
+      const firstMark = marks[0], mi = ws.indexOf(firstMark);
+      // stem part: words before first marker
+      const stemRows = []; rs.forEach((r, ri) => { const pre = r.w.filter(w => ws.findIndex(x => x.w === w) < mi); if (pre.length) stemRows.push({ w: pre, left: pre[0].l2, ri }); });
+      const stmts = [], stemPre = [], stemPost = []; let inSt = false, stLeft = 0, stemLeft = stemRows.length ? stemRows[0].left : 0;
+      for (const r of stemRows) {
+        const f = r.w[0];
+        if (ROMAN_RE.test(f.t)) { inSt = true; stLeft = r.w[1] ? r.w[1].l2 : f.r2; stmts.push(r.w.slice(1).map(w => w.t).join(' ')); }
+        else if (inSt && Math.abs(r.left - stLeft) < Math.abs(r.left - stemLeft) && stemPost.length === 0) stmts[stmts.length - 1] += ' ' + r.w.map(w => w.t).join(' ');
+        else (inSt ? stemPost : stemPre).push(r.w.map(w => w.t).join(' '));
+      }
+      let text = clean([...stemPre, ...stemPost].filter(t => !/^fig[-:\s.]*[a-z]?$/i.test(t.trim())).join(' '));
+      // options
+      const opts = marks.map(m => ({ k: 'abcd'[marks.indexOf(m)], t: [], l: m.w.l2, ri: m.ri }));
+      const markSet = new Set(marks.map(m => m.w));
+      rs.forEach((r, ri) => {
+        let curO = null;
+        r.w.forEach(w => {
+          const mk = opts.find((o, oi) => marks[oi].w === w); if (mk) { curO = mk; return; }
+          if (ws.findIndex(x => x.w === w) < mi) return;
+          if (curO && curO.ri === ri) curO.t.push(w.t);
+        });
+      });
+      // continuation rows right after the last marker row
+      const lastRi = Math.max(...opts.map(o => o.ri)); let prevBot = rs[lastRi].bot, trailStart = rs.length;
+      for (let ri = lastRi + 1; ri < rs.length; ri++) {
+        const r = rs[ri];
+        if (r.top - prevBot < mh * 0.9 && r.w.every(w => !markSet.has(w))) {
+          const cand2 = opts.filter(o => o.ri === lastRi || true);
+          let attached = false;
+          for (const w of r.w) { const o = cand2.filter(o => o.l <= w.l2 + mh * 0.6 && o.ri >= lastRi - 1).sort((a, b) => b.l - a.l)[0]; if (o) { o.t.push(w.t); attached = true; } }
+          if (attached && r.left >= Math.min(...opts.filter(o => o.ri >= lastRi - 1).map(o => o.l)) - mh) { prevBot = r.bot; continue; }
+        }
+        trailStart = ri; break;
+      }
+      const trail = clean(rs.slice(trailStart).map(r => r.w.map(w => w.t).join(' ')).join(' '));
+      b.opts = opts.map(o => ({ k: o.k, t: clean(o.t.join(' ')) }));
+      b.text = text; b.stmts = stmts.map(clean); b.trail = trail; b.top = b.numRow.top; b.bot = rs[Math.max(lastRi, trailStart - 1)].bot; b.col = k;
+      if (/(observe|answer|read the following|see the following|following (diagram|passage|figure)|notice the)/i.test(trail) && /\d{2,3}/.test(trail)) {
+        const c = trail.replace(/^.*?(Situation Set Based Questions and Answers|Multiple Completion Based Questions and Answers|General Multiple Choice Questions and Answers)\s*/i, '');
+        const nums = (c.match(/\b\d{2,3}\b/g) || []).map(Number).slice(0, 4);
+        for (const n of nums) ctxMap[n] = c;
+      }
+      if (b.fig) { b.figBox = b.fig; }
+    }
+    // order matters: figure attached to next question for shared context ("answer questions 135 and 136")
+    for (let i = 0; i < blocks.length; i++) { const b = blocks[i]; if (b.opts) { if (b.figBox) { const c = ctxMap[b.n]; if (c) (c.match(/\b\d{2,3}\b/g) || []).map(Number).forEach(n => { if (!figMap[n]) figMap[n] = b.figBox; }); } } }
+    b_all: for (const b of blocks) {
+      if (!b.opts) continue;
+      b.ownFig = b.figBox || figMap[b.n] || null;
+      qs.push(b);
+    }
+  }
+  // answer circles -> nearest question above in same column
+  for (const c of circles) {
+    c.letter = opts.readLetter ? opts.readLetter(c) : classifyLetter(gray, W, H, c);
+    const cands = allB.filter(b => b.col === colOf(c.x - tol * 0.5) && b.top <= c.y + mh).sort((a, b) => b.top - a.top);
+    const q = cands[0]; if (q && !q.circle) q.circle = c;
+  }
+  // include blocks that failed completeness? (already in skipped)
+  const out = qs.sort((a, b) => a.col - b.col || a.top - b.top).map(b => ({
+    n: b.n, kind: b.stmts.length ? 'multi' : 'mcq', ctx: ctxMap[b.n] || '', text: b.text, stmts: b.stmts, opts: b.opts,
+    book: b.circle && b.circle.letter ? b.circle.letter : null, figBox: b.ownFig
+  })).filter(q => q.text.length > 3 && q.opts.every(o => o.t.length));
+  const dropped = qs.length - out.length;
+  if (dropped) notes.push(dropped + ' dropped (empty option text)');
+  return { qs: out, skipped, notes, circles: circles.length };
+}
+/* ENGINE END */
+
+
+/* ---------- page reading (ML Kit on the phone) ---------- */
+const NATIVE = n => (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins[n]) || null;
 function loadImg(file) {
   return new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error('Cannot read this image')); i.src = URL.createObjectURL(file); });
 }
-async function prep(file) {
-  const im = await loadImg(file), M = 2000, sc = Math.min(1, M / Math.max(im.naturalWidth, im.naturalHeight));
-  const c = document.createElement('canvas'); c.width = Math.round(im.naturalWidth * sc); c.height = Math.round(im.naturalHeight * sc);
-  c.getContext('2d').drawImage(im, 0, 0, c.width, c.height);
-  URL.revokeObjectURL(im.src);
-  return { canvas: c, b64: c.toDataURL('image/jpeg', .8).split(',')[1] };
+function drawScaled(im, maxSide) {
+  const sc = Math.min(1, maxSide / Math.max(im.naturalWidth, im.naturalHeight)), c = document.createElement('canvas');
+  c.width = Math.round(im.naturalWidth * sc); c.height = Math.round(im.naturalHeight * sc);
+  c.getContext('2d').drawImage(im, 0, 0, c.width, c.height); return c;
 }
-function crop(canvas, box) {
-  if (!Array.isArray(box) || box.length !== 4) return null;
-  let [y1, x1, y2, x2] = box.map(v => Math.max(0, Math.min(1000, +v || 0)));
-  if (y2 - y1 < 25 || x2 - x1 < 25) return null;
-  const p = 10; y1 = Math.max(0, y1 - p); x1 = Math.max(0, x1 - p); y2 = Math.min(1000, y2 + p); x2 = Math.min(1000, x2 + p);
-  const sx = x1 / 1000 * canvas.width, sy = y1 / 1000 * canvas.height, w = (x2 - x1) / 1000 * canvas.width, hh = (y2 - y1) / 1000 * canvas.height;
-  const k = Math.min(1, 640 / Math.max(w, hh)), c = document.createElement('canvas');
-  c.width = Math.max(1, Math.round(w * k)); c.height = Math.max(1, Math.round(hh * k));
-  c.getContext('2d').drawImage(canvas, sx, sy, w, hh, 0, 0, c.width, c.height);
+function grayOf(canvas) {
+  const w = canvas.width, h = canvas.height, d = canvas.getContext('2d').getImageData(0, 0, w, h).data, g = new Uint8Array(w * h);
+  for (let i = 0, j = 0; i < g.length; i++, j += 4) g[i] = (d[j] * 77 + d[j + 1] * 150 + d[j + 2] * 29) >> 8;
+  return g;
+}
+function cropCanvas(src, box, maxSide = 640) { // box in lo-res coords; src is the hi-res canvas, k = scale
+  const [x0, y0, x1, y1] = box, w = x1 - x0, h = y1 - y0; if (w < 10 || h < 10) return null;
+  const k = Math.min(1, maxSide / Math.max(w, h)), c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(w * k)); c.height = Math.max(1, Math.round(h * k));
+  c.getContext('2d').drawImage(src.canvas, x0 * src.k, y0 * src.k, w * src.k, h * src.k, 0, 0, c.width, c.height);
   return c.toDataURL('image/jpeg', .8);
 }
-function toQ(r, canvas) {
-  const opts = (r.options || []).map((o, i) => ({ k: norm(o.key) || 'abcd'[i] || '?', t: o.text || '' }));
-  const book = norm(r.book_answer);
-  return { id: uid(), n: r.number ?? null, kind: r.kind || 'mcq', ctx: r.context || '', text: r.text || '', stmts: r.statements || [], opts,
-    book, correct: book, figure: crop(canvas, r.figure_box) };
+async function readPage(file, onStep) {
+  const ml = NATIVE('MlKitOcr'); if (!ml) throw new Error('Text reading only works inside the Android app.');
+  const im = await loadImg(file);
+  const lo = drawScaled(im, 2200), hi = drawScaled(im, 3600); URL.revokeObjectURL(im.src);
+  const t0 = Date.now(); onStep && onStep('reading text…');
+  const res = await ml.recognize({ data: lo.toDataURL('image/jpeg', .9).split(',')[1] });
+  const t1 = Date.now();
+  const W = lo.width, H = lo.height, gray = grayOf(lo), k = hi.width / lo.width;
+  const hiCtx = hi.getContext('2d');
+  const readLetter = c => { // read the answer letter from the sharp hi-res photo
+    const r = (c.w + c.h) / 4 * k, cx = c.cx * k, cy = c.cy * k, R = Math.ceil(r * 1.5), x0 = Math.max(0, Math.round(cx - R)), y0 = Math.max(0, Math.round(cy - R));
+    const cw = Math.min(hi.width - x0, 2 * R), ch = Math.min(hi.height - y0, 2 * R); if (cw < 8 || ch < 8) return null;
+    const d = hiCtx.getImageData(x0, y0, cw, ch).data, g = new Uint8Array(cw * ch);
+    for (let i = 0, j = 0; i < g.length; i++, j += 4) g[i] = (d[j] * 77 + d[j + 1] * 150 + d[j + 2] * 29) >> 8;
+    return classifyLetter(g, cw, ch, { cx: cx - x0, cy: cy - y0, w: c.w * k, h: c.h * k });
+  };
+  const circles = findCircles(gray, W, H);
+  const out = parsePage(res.words || [], circles, W, H, gray, { readLetter });
+  const t2 = Date.now();
+  const hiK = { canvas: hi, k };
+  const qs = out.qs.map(q => ({
+    id: uid(), n: q.n, kind: q.kind, ctx: q.ctx, text: q.text, stmts: q.stmts, opts: q.opts, book: q.book, correct: q.book,
+    figure: q.figBox ? cropCanvas(hiK, q.figBox) : null
+  }));
+  return { qs, skipped: out.skipped, notes: out.notes, circles: circles.length, ocrMs: t1 - t0, parseMs: t2 - t1, words: res.words || [] };
 }
 
-/* ---------- speech ---------- */
-function wav(b64, rate) {
-  const bin = atob(b64), n = bin.length, buf = new ArrayBuffer(44 + n), v = new DataView(buf);
-  const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
-  w(0, 'RIFF'); v.setUint32(4, 36 + n, true); w(8, 'WAVE'); w(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
-  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, 'data'); v.setUint32(40, n, true);
-  const u = new Uint8Array(buf, 44); for (let i = 0; i < n; i++) u[i] = bin.charCodeAt(i);
-  return new Blob([buf], { type: 'audio/wav' });
-}
+/* ---------- speech (the phone's own voice) ---------- */
+const bnShare = t => ((t.match(/[ঀ-৿]/g) || []).length) / Math.max(1, t.length);
 const Voice = {
-  cache: new Map(), el: new Audio(), token: 0, speaking: false, warned: false,
-  async get(text) {
-    const k = S.voice + '|' + S.ttsModel + '|' + text;
-    if (this.cache.has(k)) return this.cache.get(k);
-    const j = await gem('tts', {
-      contents: [{ parts: [{ text: 'Read this aloud clearly in a natural, friendly voice: ' + text }] }],
-      generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: S.voice } } } }
-    });
-    const part = (j.candidates?.[0]?.content?.parts || []).find(p => p.inlineData || p.inline_data);
-    if (!part) throw new Error('No audio returned');
-    const d = part.inlineData || part.inline_data;
-    const rate = +((/rate=(\d+)/.exec(d.mimeType || d.mime_type || '') || [])[1]) || 24000;
-    const url = URL.createObjectURL(wav(d.data, rate));
-    this.cache.set(k, url); return url;
-  },
-  prefetch(text) { if (text) this.get(text).catch(() => {}); },
-  stop() { this.token++; this.speaking = false; try { this.el.pause(); } catch (e) {} try { speechSynthesis.cancel(); } catch (e) {} },
+  token: 0, speaking: false,
+  stop() { this.token++; this.speaking = false; const T = NATIVE('NativeTts'); try { T && T.stop(); } catch (e) {} try { speechSynthesis.cancel(); } catch (e) {} },
+  prefetch() {},
   async say(text) {
-    this.stop(); const my = this.token; this.speaking = true;
+    this.stop(); const my = this.token; this.speaking = true; let ok = false;
+    const T = NATIVE('NativeTts');
     try {
-      if (S.engine === 'device') throw new Error('device');
-      const url = await this.get(text);
-      if (my !== this.token) return false;
-      this.el.src = url; this.el.preservesPitch = true; this.el.playbackRate = S.speed;
-      const done = new Promise(r => { this.el.onended = () => r(true); this.el.onpause = () => r(false); });
-      await this.el.play();
-      const ok = await done; if (my === this.token) this.speaking = false; return ok;
-    } catch (e) {
-      if (my !== this.token) return false;
-      if (e.message !== 'device' && !this.warned) { toast('Using device voice: ' + e.message); this.warned = true; }
-      const ok = await new Promise(res => {
-        try { const u = new SpeechSynthesisUtterance(text); u.rate = S.speed; u.onend = () => res(true); u.onerror = () => res(false); speechSynthesis.speak(u); } catch (e2) { res(false); }
-      });
-      if (my === this.token) this.speaking = false; return ok;
-    }
+      if (T) { const r = await T.speak({ text, rate: S.speed, lang: bnShare(text) > 0.25 ? 'bn-BD' : 'en-US' }); ok = !(r && r.stopped); }
+      else ok = await new Promise(res => { try { const u = new SpeechSynthesisUtterance(text); u.rate = S.speed; u.onend = () => res(true); u.onerror = () => res(false); speechSynthesis.speak(u); } catch (e) { res(false); } });
+    } catch (e) { toast('Voice: ' + e.message); ok = false; }
+    if (my === this.token) this.speaking = false;
+    return ok && my === this.token;
   }
 };
 const RN = ['i', 'ii', 'iii', 'iv', 'v'];
@@ -301,6 +523,7 @@ const optText = (q, k) => (q.opts.find(o => o.k === k) || {}).t || '';
 const spokenQ = q => ['Question ' + (q.n ?? '') + '.', q.ctx, q.text, ...q.stmts.map((s, i) => RN[i] + '. ' + s), ...q.opts.map(o => 'Option ' + o.k + '. ' + o.t + '.')].filter(Boolean).join(' ');
 const spokenA = q => q.correct ? `Answer: option ${q.correct}, ${optText(q, q.correct)}.` : '';
 const spoken = q => spokenQ(q) + (S.ans === 'yes' ? ' ' + spokenA(q) : '');
+
 
 /* ---------- navigation ---------- */
 let RUN = 0;
@@ -393,22 +616,22 @@ async function scanView(p) {
 
   async function run(files) {
     files = [...files]; if (!files.length) return;
-    if (!S.key) { say('Add your Gemini API key in Settings first.'); return; }
     b1.disabled = b2.disabled = sel.disabled = true;
     let set = sel.value === 'new' ? { id: uid(), name: 'Scan · ' + fmtDate(t), date: t, created: Date.now(), qs: [] } : sets.find(s => s.id === sel.value);
     for (let f = 0; f < files.length; f++) {
       try {
-        const t0 = Date.now();
         say(`Image ${f + 1}/${files.length}: reading…`);
-        const { canvas, b64 } = await prep(files[f]);
-        const t1 = Date.now();
-        const raw = await extract(b64);
-        const t2 = Date.now();
+        const r = await readPage(files[f]);
         const have = new Set(set.qs.map(q => q.n + '|' + q.text.slice(0, 30)));
-        const qs = raw.map(r => toQ(r, canvas)).filter(q => !have.has(q.n + '|' + q.text.slice(0, 30)));
-        if (!qs.length) { say('  no new questions found'); continue; }
-        set.qs.push(...qs); await DB.put(set);
-        say(`  ${qs.length} questions, ${qs.filter(q => q.correct).length} with answers (prep ${((t1 - t0) / 1000).toFixed(1)}s, AI ${((t2 - t1) / 1000).toFixed(1)}s)`);
+        const qs = r.qs.filter(q => !have.has(q.n + '|' + q.text.slice(0, 30)));
+        say(`  ${qs.length} questions, ${qs.filter(q => q.correct).length} with answers · ${((r.ocrMs + r.parseMs) / 1000).toFixed(1)}s`);
+        if (r.skipped.length) say(`  skipped (could not read the options): ${r.skipped.join(', ')}`);
+        if (S.debug === 'yes') {
+          const lines = new Map(); r.words.forEach(w => { (lines.get(w.ln) || lines.set(w.ln, []).get(w.ln)).push(w.t); });
+          say(`  [debug] words ${r.words.length}, circles ${r.circles}, answers: ` + qs.map(q => q.n + '=' + (q.correct || '?')).join(' '));
+          say('  [debug] text: ' + [...lines.values()].slice(0, 60).map(l => l.join(' ')).join(' | '));
+        }
+        if (qs.length) { set.qs.push(...qs); await DB.put(set); }
       } catch (e) { say('Error: ' + e.message); }
     }
     if (set.qs.length) after.replaceChildren(btn('Open set', () => { history.replaceState({ v: 'set', p: { id: set.id } }, ''); render(); }, 'solid'));
@@ -417,7 +640,7 @@ async function scanView(p) {
   view('Scan', [
     h('span', { class: 'lbl' }, 'Add to'), sel,
     h('div', { class: 'row', style: 'margin-top:14px' }, b1, b2), cam, gal,
-    h('p', { class: 'dim' }, 'Photo a page. The app reads every MCQ and the answer mark on the right side.'),
+    h('p', { class: 'dim' }, 'Photo a page, as flat and straight as you can. The app reads every MCQ and the answer mark on the right side.'),
     log, after
   ]);
 }
@@ -470,7 +693,7 @@ async function studyView(p) {
       h('div', { class: 'row' }, btn('◀', () => nav(-1)), btn(shown ? 'Hide answer' : 'Show answer', () => { shown = !shown; draw(); }), btn('▶', () => nav(1))),
       h('div', { class: 'row' },
         btn(playing ? '■ Stop' : '▶ Listen from here', play, 'solid'),
-        btn(S.speed + '×', () => { S.speed = SP[(SP.indexOf(S.speed) + 1) % SP.length] || 1; saveS(); Voice.el.playbackRate = S.speed; draw(); }))
+        btn(S.speed + '×', () => { S.speed = SP[(SP.indexOf(S.speed) + 1) % SP.length] || 1; saveS(); draw(); }))
     ]);
   }
   draw();
@@ -517,19 +740,14 @@ async function quizView(p) {
 
 /* ---------- settings ---------- */
 async function settingsView() {
-  const field = (label, key, type = 'text') => [h('span', { class: 'lbl' }, label), h('input', { type, value: S[key], oninput: e => { S[key] = e.target.value.trim(); saveS(); } })];
   const pick = (label, key, items, num) => [h('span', { class: 'lbl' }, label), h('select', { onchange: e => { S[key] = num ? +e.target.value : e.target.value; saveS(); } },
     items.map(([v, l]) => h('option', { value: v, selected: String(S[key]) === String(v) ? '' : null }, l)))];
   view('Settings', [
-    field('Gemini API key (aistudio.google.com/apikey)', 'key', 'password'),
-    field('Reading model', 'model'),
-    pick('Voice engine', 'engine', [['gemini', 'Gemini (human, slower start)'], ['device', 'Phone voice (instant)']]),
-    field('Gemini voice model', 'ttsModel'),
-    pick('Voice', 'voice', ['Kore', 'Puck', 'Charon', 'Aoede', 'Leda', 'Orus', 'Zephyr', 'Sulafat', 'Achird'].map(v => [v, v])),
     pick('Speech speed', 'speed', [0.85, 1, 1.15, 1.25, 1.5, 1.75, 2].map(v => [v, v + '×']), true),
     pick('When listening', 'ans', [['yes', 'Read question, then answer'], ['no', 'Read question, pause, show answer']]),
-    h('div', { class: 'row', style: 'margin-top:16px' }, btn('Test voice', () => Voice.say('Hello! This is how I will sound.').catch(e => toast(e.message)))),
-    h('p', { class: 'dim' }, 'Your key stays on this phone and is sent only to Google.')
+    pick('Scan details', 'debug', [['no', 'Normal'], ['yes', 'Show what was read (for fixing problems)']]),
+    h('div', { class: 'row', style: 'margin-top:16px' }, btn('Test voice', () => Voice.say('Hello! This is how I will sound.'))),
+    h('p', { class: 'dim' }, 'Everything runs on this phone. Pick a nicer voice in Android Settings, Text-to-speech output.')
   ]);
 }
 

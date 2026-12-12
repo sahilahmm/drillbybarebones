@@ -1,11 +1,6 @@
 # Drill
 
-Scan a page of MCQs, the app reads each question and the answer mark, checks it online, teaches it aloud, then quizzes you. Sets are grouped by date and can be renamed.
-
-## Get your free Gemini key
-1. Open aistudio.google.com/apikey and sign in.
-2. Create an API key and copy it.
-3. Paste it in the app under Settings.
+Scan a page of MCQs. Text is read on the phone with Google ML Kit (no internet, no key), answers are read from the marks on the right side, and the phone speaks each question. Sets are grouped by date and can be renamed.
 
 ## Build the APK
 1. Create a new GitHub repo and upload everything in this folder (keep the `.github` and `signing` folders).
